@@ -20,7 +20,8 @@ pub(crate) mod hotkeys;
 pub(crate) mod keyhook;
 pub(crate) mod layouts;
 pub(crate) mod notify;
-
+pub(crate) mod pad_view;
+pub(crate) mod padchord;
 pub(crate) mod perf;
 pub(crate) mod playtime;
 pub(crate) mod profiles;
@@ -29,7 +30,7 @@ pub(crate) mod runtime;
 pub(crate) mod snap;
 pub(crate) mod store;
 pub(crate) mod ui;
-mod wiring;
+pub(crate) mod wiring;
 
 pub(crate) use runtime::{Event, Runtime};
 pub(crate) use store::FeatureSettings;

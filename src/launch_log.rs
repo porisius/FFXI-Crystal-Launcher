@@ -19,8 +19,13 @@ pub enum ExitKind {
     Normal,
     /// `GameStart returned ...; exit code N`.
     Code { code: i32 },
+    /// The game lost its connection in the world and ended through its disconnect dialog.
+    Disconnected,
     /// Ended soon after spawn with nothing recognisable in the log.
     Startup,
+    /// Past startup, the host ended with exit status 0 and no exit line, no lost connection and
+    /// no crash dump: a deliberate quit such as Windower's //terminate (`host_exit::DELIBERATE_EXIT`).
+    Ended,
     /// Anything else.
     Other,
     /// The POL-less loader reported an error (its message, one line).
@@ -36,6 +41,9 @@ pub struct ExitReport {
     pub exit_status: Option<i32>,
     /// Whether the client ended inside the startup window.
     pub during_startup: bool,
+    /// The host wrote a crash dump before it ended.
+    #[serde(default)]
+    pub crash_dump: bool,
     /// One English line for the history file and logs; the Accounts page shows
     /// `message()`, the same line in the current language.
     pub summary: String,
@@ -44,7 +52,7 @@ pub struct ExitReport {
 impl ExitReport {
     /// Everything except a clean quit is worth the user's attention.
     pub fn is_problem(&self) -> bool {
-        self.kind != ExitKind::Normal
+        !matches!(self.kind, ExitKind::Normal | ExitKind::Ended)
     }
 
     /// `summary` in the current language, worded from the report's fields.
@@ -62,6 +70,8 @@ impl ExitReport {
             ExitKind::Normal => t("Game closed normally").into(),
             ExitKind::Code { code } if startup => tf("Game exited during startup with code {code}", &[("code", code)]),
             ExitKind::Code { code } => tf("Game exited with code {code}", &[("code", code)]),
+            ExitKind::Disconnected => t("Game closed after losing its connection").into(),
+            ExitKind::Ended => t("Game closed").into(),
             ExitKind::Startup => match process {
                 Some(code) => tf("Game exited during startup (process exit {code})", &[("code", &code)]),
                 None => t("Game exited during startup").into(),
@@ -82,7 +92,7 @@ impl ExitReport {
 
     /// A report whose `summary` is its English message.
     fn new(kind: ExitKind, exit_status: Option<i32>, during_startup: bool) -> Self {
-        let mut report = ExitReport { kind, exit_status, during_startup, summary: String::new() };
+        let mut report = ExitReport { kind, exit_status, during_startup, crash_dump: false, summary: String::new() };
         report.summary = report.message_in(Lang::En);
         report
     }
@@ -112,23 +122,49 @@ pub enum LoaderEnd {
     Closed,
     /// The user's "Close games instantly" ended the game host (`game_shutdown::terminate`).
     Terminated,
+    /// The loader reported `game_disconnected` for this game before it ended.
+    Disconnected,
+}
+
+/// What the host's process left behind (`host_exit::End::evidence`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostExit {
+    /// Its exit status; `None` when unread.
+    pub status: Option<u32>,
+    /// It wrote a crash dump.
+    pub dump: bool,
+    /// It reported `game_disconnected` first.
+    pub disconnected: bool,
 }
 
 /// Classify a loader session's end. `ran` is measured from when the session was handed over.
 pub fn classify_loader_end(end: &LoaderEnd, ran: Duration) -> ExitReport {
+    classify_host_end(end, ran, HostExit::default())
+}
+
+/// `classify_loader_end` with the host's own evidence. A pipe that closed without an exit line
+/// past startup is `Ended` only on a deliberate exit status; a lost connection first makes it a
+/// disconnect; anything else stays an unexpected close, with its status for Recovery to read.
+pub fn classify_host_end(end: &LoaderEnd, ran: Duration, host: HostExit) -> ExitReport {
     let during_startup = ran < STARTUP_WINDOW && !matches!(end, LoaderEnd::SignedOut | LoaderEnd::Terminated);
+    let status = host.status.map(|code| code as i32);
     let (kind, exit_status) = match end {
         LoaderEnd::SignedOut => (ExitKind::Normal, Some(0)),
         LoaderEnd::Terminated => (ExitKind::Normal, None),
         LoaderEnd::Exit(0) if !during_startup => (ExitKind::Normal, Some(0)),
         LoaderEnd::Exit(code) => (ExitKind::Code { code: *code }, Some(*code)),
+        LoaderEnd::Disconnected => (ExitKind::Disconnected, None),
         LoaderEnd::Error(message) => {
             (ExitKind::LoaderError { message: message.chars().take(160).collect() }, None)
         }
-        LoaderEnd::Closed if during_startup => (ExitKind::Startup, None),
-        LoaderEnd::Closed => (ExitKind::Other, None),
+        LoaderEnd::Closed if during_startup => (ExitKind::Startup, status),
+        LoaderEnd::Closed if host.disconnected => (ExitKind::Disconnected, status),
+        LoaderEnd::Closed if host.status == Some(crate::host_exit::DELIBERATE_EXIT) && !host.dump => (ExitKind::Ended, status),
+        LoaderEnd::Closed => (ExitKind::Other, status),
     };
-    ExitReport::new(kind, exit_status, during_startup)
+    let mut report = ExitReport::new(kind, exit_status, during_startup);
+    report.crash_dump = host.dump;
+    report
 }
 
 /// What a supervisor needs to describe and record one launch when it ends.
@@ -218,15 +254,32 @@ pub fn network_failure(message: &str) -> bool {
     crate::viewer::is_network_not_ready_message(message) || message.contains("POL result -19)")
 }
 
-/// A sign-in that PlayOnline's member login refused: a verdict on the account, such as its
-/// password, or a one-time code it asked for and was not given. The loader's words are the
-/// same for both (only POL's result number differs, and none is known to mean "a code is
-/// needed"), so a refused sign-in that went without a code may be an account that now uses one.
+/// The loader's words for a member login the core failed, up to its state number.
+const MEMBER_LOGIN_FAILED: &str = "Native PlayOnline member login failed (state ";
+
+/// A sign-in that PlayOnline's member login failed: Crystal starts no further sign-in of that
+/// account by itself. Only POL's result number says why (`code_refused`).
 /// Only the loader's member-login stage counts: its network-level connection fails before any
 /// password or code is sent, a cancelled login gave no verdict, and a network failure (-19) is
 /// none either. An older loader names no stage, so none of its failures count.
 pub fn sign_in_refused(message: &str) -> bool {
-    message.contains("Native PlayOnline member login failed (state ") && !network_failure(message)
+    message.contains(MEMBER_LOGIN_FAILED) && !network_failure(message)
+}
+
+/// The member-login results that PlayOnline's own Viewer answers by asking for the Square Enix
+/// password and one-time code again (app.dll 1019d43a; pol-spec 01 §4.5). It shows every other
+/// one as a plain error.
+const CODE_REFUSALS: [i32; 4] = [-5310, -5311, -5312, -5426];
+
+/// A refused member login (`sign_in_refused`) that a one-time code could answer: PlayOnline
+/// refused the Square Enix password or code. Any other failed member login (a connection lost
+/// during it, the PlayOnline password) says nothing about codes: no code is asked for, and
+/// the account is not taken for one that uses them.
+pub fn code_refused(message: &str) -> bool {
+    let Some((_, numbers)) = message.split_once(MEMBER_LOGIN_FAILED) else { return false };
+    let Some((state, result)) = numbers.split_once(", POL result ") else { return false };
+    let result = result.split_once(')').map_or(result, |(result, _)| result);
+    [state, result].iter().any(|code| code.parse().is_ok_and(|code: i32| CODE_REFUSALS.contains(&code)))
 }
 
 /// A sign-in that ended because its worker or game host went away before reporting a
@@ -315,6 +368,40 @@ mod tests {
         assert!(error.is_problem());
         assert_eq!(classify_loader_end(&LoaderEnd::Closed, short).kind, ExitKind::Startup);
         assert_eq!(classify_loader_end(&LoaderEnd::Closed, long).summary, "Game closed unexpectedly");
+        let lost = classify_loader_end(&LoaderEnd::Disconnected, long);
+        assert_eq!((lost.kind.clone(), lost.exit_status, lost.during_startup), (ExitKind::Disconnected, None, false));
+        assert_eq!(lost.summary, "Game closed after losing its connection");
+        assert!(lost.is_problem());
+    }
+
+    /// A closed pipe is a deliberate quit only on the host's exit status 0 (Windower's
+    /// //terminate, Ashita's /terminate), with no dump and no lost connection, past startup.
+    #[test]
+    fn a_closed_pipe_is_judged_by_the_hosts_exit_status() {
+        crate::i18n::set(crate::i18n::Lang::En);
+        let (long, short) = (Duration::from_secs(600), Duration::from_secs(5));
+        let host = |status: Option<u32>, dump, disconnected| HostExit { status, dump, disconnected };
+        let closed = |ran, evidence| classify_host_end(&LoaderEnd::Closed, ran, evidence);
+        let ended = closed(long, host(Some(0), false, false));
+        assert_eq!((ended.kind.clone(), ended.exit_status, ended.summary.as_str()), (ExitKind::Ended, Some(0), "Game closed"));
+        assert!(!ended.is_problem() && !ended.crash_dump);
+        // Task Manager (1), Process.Kill (-1), an access violation, an unread status.
+        for (status, summary) in [(Some(1), "Game closed unexpectedly (process exit 1)"), (Some(u32::MAX), "Game closed unexpectedly (process exit -1)"),
+            (Some(0xC000_0005), "Game closed unexpectedly (process exit -1073741819)"), (None, "Game closed unexpectedly")] {
+            let report = closed(long, host(status, false, false));
+            assert_eq!((report.kind.clone(), report.summary.as_str()), (ExitKind::Other, summary));
+            assert!(report.is_problem());
+        }
+        let dumped = closed(long, host(Some(0), true, false));
+        assert_eq!(dumped.kind, ExitKind::Other);
+        assert!(dumped.crash_dump, "a dump is a crash whatever the status");
+        assert_eq!(closed(long, host(Some(0), false, true)).kind, ExitKind::Disconnected, "a lost connection first is a disconnect");
+        let early = closed(short, host(Some(0), false, false));
+        assert_eq!((early.kind, early.during_startup), (ExitKind::Startup, true), "a terminate during startup stays a startup end");
+        // Ends with their own exit line ignore the host's status; old records read back.
+        assert_eq!(classify_host_end(&LoaderEnd::Exit(-14), long, host(Some(0), false, false)).kind, ExitKind::Code { code: -14 });
+        let old: ExitReport = serde_json::from_str(r#"{"kind":"Other","exit_status":null,"during_startup":false,"summary":"x"}"#).unwrap();
+        assert!(!old.crash_dump);
     }
 
     #[test]
@@ -352,6 +439,8 @@ mod tests {
             classify_loader_end(&LoaderEnd::SignedOut, short),
             ExitReport::other(Some(1)),
             ExitReport::other(None),
+            classify_loader_end(&LoaderEnd::Disconnected, long),
+            classify_host_end(&LoaderEnd::Closed, long, HostExit { status: Some(0), ..HostExit::default() }),
         ];
         for report in &reports {
             assert_eq!(report.message(), report.summary, "{report:?}");
@@ -470,6 +559,31 @@ mod tests {
         assert!(network_failure("Game loader error during startup: Native PlayOnline member login failed (state 39, POL result -19). (Windower via crystal-loader)."));
     }
 
+    /// User report 2026-11-14: an account without one-time codes was asked for one after a crash
+    /// or reconnect. Every refused member login counted as "may need a code". PlayOnline's own
+    /// Viewer asks for the code again only after -5310, -5311, -5312 and -5426 (app.dll 1019d43a);
+    /// -5312 and -5311 are this PC's refused Square Enix password (2026-10-18) and code (2026-11-10).
+    #[test]
+    fn only_playonlines_own_code_refusals_ask_for_a_code() {
+        let failed = |state: i32, result: i32| format!("Game loader error during startup: Native PlayOnline member login failed (state {state}, POL result {result}). (Windower via crystal-loader).");
+        for code in [-5310, -5311, -5312, -5426] {
+            for message in [failed(code, code), failed(code, 0), failed(39, code)] {
+                assert!(sign_in_refused(&message) && code_refused(&message), "{message}");
+            }
+        }
+        // Refused, but not for a code: a lost connection (-1036, -1025, -1039), -202 (2026-11-02).
+        for (state, result) in [(-1036, -1036), (39, -1036), (-1025, -1025), (-1039, -1039), (-202, 0), (-5309, -5309), (-5313, -5313)] {
+            let message = failed(state, result);
+            assert!(sign_in_refused(&message) && !code_refused(&message), "{message}");
+        }
+        // Never another stage's failure, whatever its number.
+        for message in ["Game loader error during startup: Native PlayOnline network connection failed (state -5311, POL result -5311).",
+            "Game loader error during startup: Native PlayOnline login was cancelled at state -5311 (POL result -5311).",
+            "Game loader error during startup: Native PlayOnline login failed (state -5311, POL result -5311).", "Sign-in failed"] {
+            assert!(!code_refused(message), "{message}");
+        }
+    }
+
     #[test]
     fn launch_errors_split_into_message_and_log_path() {
         let (message, log) = split_log(r"Client exited during login/startup (exit code: 1). Log: C:\d\logs\a.stderr.log");
@@ -484,7 +598,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("logs")).unwrap();
         let log = dir.join("logs").join("a.stderr.log");
-        let history = dir.join("iced-launcher").join("launch-history.log");
+        let history = crate::storage::Layout::at(&dir).history();
         let session = Session { history: history.clone(), label: "Main".into(), log: log.clone() };
         let report = classify_loader_end(&LoaderEnd::Error("FFXiMain.dll not found".into()), Duration::from_secs(3));
         session.record(&report.summary);

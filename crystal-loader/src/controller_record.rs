@@ -31,8 +31,7 @@ fn hash(bytes: &[u8]) -> Option<[u8; 32]> {
     (unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, std::ptr::null(), 0, bytes.as_ptr(), u32::try_from(bytes.len()).ok()?, result.as_mut_ptr(), 32) } >= 0).then_some(result)
 }
 pub(crate) fn root() -> Option<PathBuf> {
-    std::env::var_os("CRYSTAL_DATA_ROOT").or_else(|| std::env::var_os("LOCALAPPDATA"))
-        .map(|p| PathBuf::from(p).join("Crystal Launcher/controller-discovery"))
+    Some(crate::data_paths::controller_discovery())
 }
 fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
@@ -60,9 +59,14 @@ fn game_dinput8() -> Option<PathBuf> {
 
 /// The game's own `padmode000` gamepad flag; None when malformed.
 pub(crate) fn gamepad_enabled(padmode: &str) -> Option<bool> {
+    padmode_flag(padmode, 0)
+}
+
+/// One `padmode000` flag (0 gamepad on, 4 keep working in the background); None when malformed.
+pub(crate) fn padmode_flag(padmode: &str, index: usize) -> Option<bool> {
     let fields: Vec<_> = padmode.split(',').map(str::trim).collect();
     if fields.len() < 6 || !fields[..6].iter().all(|field| matches!(*field, "0" | "1")) { return None; }
-    Some(fields[0] == "1")
+    Some(fields[index] == "1")
 }
 
 /// Connected XInput slots, from the system xinput1_4.dll, loaded on first use

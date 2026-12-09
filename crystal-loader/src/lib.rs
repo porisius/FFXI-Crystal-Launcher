@@ -13,10 +13,14 @@ mod boot_timing;
 mod controller_catalog;
 mod controller_record;
 mod controller_settings;
+mod crash_dump;
+pub mod data_paths;
+mod disconnect;
 mod feature_check;
 mod game_modules;
 mod game_shutdown;
 mod graphics;
+mod xinput_filter;
 pub mod b64;
 pub mod wire;
 pub mod events;
@@ -32,9 +36,11 @@ mod native_handles;
 mod native_portrait;
 mod native_profile;
 mod native_social;
+pub mod pad_hide;
 mod park;
 mod pol_core;
 mod start_gate;
+mod taskbar;
 #[macro_use]
 pub mod log;
 pub mod windower_parallel;
@@ -54,6 +60,10 @@ mod hook_layout;
 mod windower_start;
 #[cfg(target_arch = "x86")]
 mod windower_plugin_settings;
+#[cfg(target_arch = "x86")]
+mod reshade_input;
+#[cfg(target_arch = "x86")]
+mod addon_files;
 
 use std::time::Duration;
 
@@ -225,6 +235,7 @@ pub fn run() -> i32 {
     startup_timing::report("log-init", log_started, log_ready);
     log!("crystal-loader {} starting{}", env!("CARGO_PKG_VERSION"), log_path.map(|p| format!(" (log {})", p.display())).unwrap_or_default());
     log!("4 GB memory: {}", if pe::this_process_large_address_aware() { "on" } else { "off (host built without /LARGEADDRESSAWARE)" });
+    crash_dump::install();
 
     let args = match args::parse(std::env::args().skip(1)) {
         Ok(a) => a,
@@ -261,6 +272,12 @@ pub fn run() -> i32 {
     }
     #[cfg(target_arch = "x86")]
     let _windower_exit_save = windower_start::ExitGuard;
+    // After the hello (Windower's injection turn is not held for it) and before anything that
+    // can create a window: Hook.dll, polcore and the game all load after the first line below.
+    match taskbar::set_app_id() {
+        Ok(()) => log!("stage: taskbar application ID {} (one group for every game host)", taskbar::APP_ID),
+        Err(e) => log!("note: taskbar application ID not set ({e}); this game's button groups by the host's path"),
+    }
     // A session and its first command can arrive in the same pipe read. Keep
     // this reader through the handoff; only consumed credential bytes are wiped.
     let mut reader = LineReader::default();
@@ -307,8 +324,16 @@ fn fail(pipe: &Pipe, code: i32, msg: String) -> i32 {
 }
 
 fn log_session(session: &proto::Session) {
-    log!("stage: session ok (v{}, region {}, install_dir {})", proto::PROTOCOL_VERSION, session.region.name(),
-        session.install_dir.as_deref().unwrap_or("(none)"));
+    // What this game's own login does, as the park line says it: a launch without
+    // character select must be visible here, not only by the worker's silence.
+    log!("stage: session ok (v{}, region {}, install_dir {}, auto_login {}, dismiss_disconnect {}, pad_hide {})", proto::PROTOCOL_VERSION, session.region.name(),
+        session.install_dir.as_deref().unwrap_or("(none)"), auto_login_text(session.auto_login), session.dismiss_disconnect, session.pad_hide.len());
+    // Before the game reads the pad: the buttons Crystal's pad hotkeys take.
+    xinput_filter::set_hide(&session.pad_hide);
+}
+
+fn auto_login_text(auto_login: proto::AutoLogin) -> String {
+    if auto_login.enabled { format!("on (slot {})", auto_login.character_slot) } else { "off".into() }
 }
 
 fn log_ffxi_settings(settings: Option<&ffxi_settings::FfxiSettings>) {
@@ -322,7 +347,7 @@ fn run_session(pipe: Pipe, reader: LineReader, session: proto::Session) -> i32 {
     log_session(&session);
     log_ffxi_settings(session.ffxi_settings.as_ref());
     ffxi_settings::install(session.ffxi_settings);
-    let cfg = game::GameConfig { region: session.region, ucs_area: session.ucs_area, install_dir: session.install_dir, pol_install_dir: session.pol_install_dir, native_auth: Some(session.native_auth), start_game: session.start_game, keep_session: session.keep_session, viewer_gaps: session.viewer_gaps, auto_away_minutes: session.auto_away_minutes, auto_login: session.auto_login };
+    let cfg = game::GameConfig { region: session.region, ucs_area: session.ucs_area, install_dir: session.install_dir, pol_install_dir: session.pol_install_dir, native_auth: Some(session.native_auth), start_game: session.start_game, keep_session: session.keep_session, viewer_gaps: session.viewer_gaps, auto_away_minutes: session.auto_away_minutes, dismiss_disconnect: session.dismiss_disconnect, auto_login: session.auto_login };
     events::start(pipe, reader);
     let game = spawn_game(move || game::run(cfg));
     finish(game.and_then(join_game))
@@ -345,12 +370,12 @@ fn run_parked(pipe: Pipe, mut reader: LineReader, mut park: proto::Park) -> i32 
     let park_started = std::time::Instant::now();
     log!("stage: park ok (v{}, region {}, install_dir {}, ffxi_settings {}, auto_login {})",
         proto::PROTOCOL_VERSION, park.region.name(), park.install_dir.as_deref().unwrap_or("(none)"),
-        park.ffxi_settings.as_ref().map_or(0, |fx| fx.len()), if park.auto_login.enabled { "on" } else { "off" });
+        park.ffxi_settings.as_ref().map_or(0, |fx| fx.len()), auto_login_text(park.auto_login));
     log_ffxi_settings(park.ffxi_settings.as_ref());
     ffxi_settings::install(park.ffxi_settings.take());
     let cfg = game::GameConfig { region: park.region, ucs_area: park.ucs_area.clone(), install_dir: park.install_dir.clone(), pol_install_dir: park.pol_install_dir.clone(),
         native_auth: None, start_game: false, keep_session: false, viewer_gaps: false, auto_away_minutes: 0,
-        auto_login: park.auto_login };
+        dismiss_disconnect: false, auto_login: park.auto_login };
     let (ready_tx, ready) = std::sync::mpsc::channel();
     let (play, play_rx) = std::sync::mpsc::channel();
     let game = match spawn_game(move || game::run_parked(cfg, ready_tx, play_rx)) {
@@ -381,10 +406,10 @@ fn run_parked(pipe: Pipe, mut reader: LineReader, mut park: proto::Park) -> i32 
     };
     let session = park.into_session(unpark);
     log_session(&session);
-    let proto::Session { native_auth, start_game, keep_session, viewer_gaps, auto_away_minutes, .. } = session;
+    let proto::Session { native_auth, start_game, keep_session, viewer_gaps, auto_away_minutes, dismiss_disconnect, .. } = session;
     events::start(pipe, reader);
     // The game thread is parked waiting for exactly this; its sign-in follows.
-    let sent = play.send(game::Play { native_auth, start_game, keep_session, viewer_gaps, auto_away_minutes });
+    let sent = play.send(game::Play { native_auth, start_game, keep_session, viewer_gaps, auto_away_minutes, dismiss_disconnect });
     let result = join_game(game);
     finish(match (sent, result) {
         (Err(_), Ok(_)) => Err("the parked game host ended before the Play".into()),
@@ -406,7 +431,7 @@ fn game_failed(pipe: &Pipe, error: String) -> i32 {
 fn finish(result: GameResult) -> i32 {
     let code = match result {
         Ok(outcome) => {
-            log!("stage: game exited with code {}{}", outcome.code, if outcome.message.is_empty() { String::new() } else { format!(": {}", outcome.message) });
+            key_log!("stage: game exited with code {}{}", outcome.code, if outcome.message.is_empty() { String::new() } else { format!(": {}", outcome.message) });
             if outcome.code != 0 && !outcome.message.is_empty() {
                 events::send(proto::error_line(&outcome.message));
             }
