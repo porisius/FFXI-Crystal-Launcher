@@ -127,9 +127,10 @@ pub(crate) fn launch(
     let options = prepared.options.clone();
     let launcher = via.as_ref().map_or("xiloader", |plan| plan.tool.name());
 
-    let logs = config.logs_directory(&account);
+    let logs = config.game_logs_directory();
     fs::create_dir_all(&logs).map_err(|e| format!("Could not create the private-server log folder: {e}"))?;
-    let log = logs.join(format!("private-{}.log", backend::unique_id()?));
+    let number = via.as_ref().map_or(0, |plan| plan.account_number);
+    let log = crate::game_log::path_in(&logs, &chrono::Local::now().naive_local(), number);
     let mut file = File::create(&log).map_err(|e| format!("Could not create the private-server launch log: {e}"))?;
     let mut lines = vec![format!("[launcher] Starting the private-server client for {} through {launcher}.", account.server.trim())];
     lines.extend(prepared.details.iter().chain(&prepared.notes).map(|line| format!("[manifest] {line}")));
@@ -223,6 +224,7 @@ pub(crate) fn launch(
     }
 
     Ok(LaunchResult {
+        connection_lost: Default::default(),
         pid,
         detail: format!("Private-server client started through {launcher}."),
         alive,
