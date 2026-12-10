@@ -61,7 +61,7 @@ use crystal_ipc::{
     RetailAuthSpec, RuntimeStage, ServerTarget, Telemetry, VirtualGameConfig,
 };
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -564,6 +564,9 @@ struct LiveSession {
     host_start_time: u64,
     reattached: bool,
     external_live: bool,
+    /// PID of the external bootloader (`ServerTarget::ExternalBootloader`) hosting this
+    /// session's game: the session ends when that process does (`bootloader::is_running`).
+    external_pid: Option<u32>,
     last_pushed_focus: Option<Option<bool>>,
 }
 
@@ -620,6 +623,7 @@ impl Default for LiveSession {
             host_start_time: 0,
             reattached: false,
             external_live: false,
+            external_pid: None,
             last_pushed_focus: None,
         }
     }
@@ -2173,9 +2177,15 @@ impl Engine {
                     .sessions
                     .get(&acc.id)
                     .is_some_and(|s| s.external_live && !self.supervisor.has_host(&acc.id));
-                if is_ext && !has_live_ffxi_window_for_account(comp, &acc.name) {
+                let loader_pid = self.sessions.get(&acc.id).and_then(|s| s.external_pid);
+                let gone = match loader_pid {
+                    Some(pid) => !crate::bootloader::is_running(pid),
+                    None => !has_live_ffxi_window_for_account(comp, &acc.name),
+                };
+                if is_ext && gone {
                     if let Some(s) = self.sessions.get_mut(&acc.id) {
                         s.external_live = false;
+                        s.external_pid = None;
                         s.shutdown_requested = false;
                         s.lamp = AccountLamp::Ready;
                         s.status_text = "Ready".into();
@@ -5721,6 +5731,20 @@ impl Engine {
         let force_now = self.config.settings.close_games_instantly || already_shutting_down;
 
         if !self.supervisor.has_host(&acc.id)
+            && self
+                .sessions
+                .get(&acc.id)
+                .is_some_and(|s| s.external_live && s.external_pid.is_some())
+        {
+            // The game runs inside the bootloader's process and its window isn't named after
+            // the account: it is closed from the game, and the session ends with the process.
+            if let Some(s) = self.sessions.get_mut(&acc.id) {
+                s.shutdown_requested = false;
+                s.status_text = "In game: close it from the game".into();
+            }
+            return;
+        }
+        if !self.supervisor.has_host(&acc.id)
             && self.sessions.get(&acc.id).is_some_and(|s| s.external_live)
         {
             let closed = close_live_ffxi_window_for_account(
@@ -7193,6 +7217,11 @@ impl Engine {
         // Stop any active startup page-cache prefetch so it never contends with FFXI `.DAT` reads.
         cancel_startup_prefetch();
 
+        if let ServerTarget::ExternalBootloader { name, exe_path, args } = &acc_probe.target {
+            self.launch_external_bootloader(&acc_probe, name, exe_path, args);
+            return;
+        }
+
         let has_host = self.supervisor.has_host(&acc_probe.id);
         let prev_ashita_bootstrapped = self
             .sessions
@@ -7420,6 +7449,64 @@ impl Engine {
                     .get(&inst.id)
                     .is_some_and(InstallUpdateStatus::needs_update)
         })
+    }
+
+    /// Starts an `ExternalBootloader` account's loader (`bootloader`) instead of a Crystal host.
+    /// The session is external: it ends when the loader's process exits.
+    fn launch_external_bootloader(
+        &mut self,
+        acc: &AccountProfile,
+        name: &str,
+        exe_path: &str,
+        args: &[String],
+    ) {
+        let ffxi_dir = self
+            .config
+            .installations
+            .iter()
+            .find(|i| i.id == acc.install_id)
+            .map(|i| PathBuf::from(&i.ffxi_dir));
+        let result = match &ffxi_dir {
+            None => Err(format!("Installation '{}' is missing", acc.install_id)),
+            Some(dir) => {
+                let exe = crate::bootloader::resolve(exe_path, dir);
+                if exe.is_file() {
+                    let work_dir = exe.parent().map_or_else(|| dir.clone(), Path::to_path_buf);
+                    crate::bootloader::start(&exe, args, &work_dir)
+                } else {
+                    Err(format!("{} was not found", exe.display()))
+                }
+            }
+        };
+        let session = self.sessions.entry(acc.id.clone()).or_default();
+        match result {
+            Ok(pid) => {
+                session.lamp = AccountLamp::Game;
+                session.status_text = format!("In game through {name}");
+                session.external_live = true;
+                session.external_pid = Some(pid);
+                session.shutdown_requested = false;
+                session.parked = false;
+                session.signed_in = false;
+                session.pre_signing_in = false;
+                session.reattached = false;
+                session.launch_started_at = Some(Instant::now());
+                session.started_at = Some(Instant::now());
+                session.started_clock = Some(chrono::Local::now().format("%H:%M").to_string());
+                self.logs.info(
+                    "engine",
+                    format!("Started '{}' through external bootloader {name} (pid {pid})", acc.name),
+                );
+            }
+            Err(err) => {
+                session.lamp = AccountLamp::Error;
+                session.status_text = err.clone();
+                self.logs.error(
+                    "engine",
+                    format!("Cannot start '{}' through {name}: {err}", acc.name),
+                );
+            }
+        }
     }
 
     fn request_launch_indices(&mut self, indices: Vec<usize>) {
@@ -9185,6 +9272,27 @@ mod tests {
         engine.save_config();
         engine.refresh_fs_probe_cache();
         engine
+    }
+
+    #[test]
+    fn external_bootloader_accounts_start_their_loader_not_a_crystal_host() {
+        let dir = std::env::temp_dir().join(format!("crystal-bootloader-test-{}", std::process::id()));
+        let mut engine = new_seeded_for_test(dir.clone());
+        let idx = engine.config.accounts.iter().position(|a| a.id == "lsb-1").unwrap();
+        engine.config.accounts[idx].target = ServerTarget::ExternalBootloader {
+            name: "TestServer".into(),
+            exe_path: "missing-loader-for-test.exe".into(),
+            args: vec!["--server".into(), "127.0.0.1".into()],
+        };
+        engine.dispatch(EngineAction::LaunchOne(idx));
+        // The loader is looked for in the install's FFXI folder; a missing one is an error on the
+        // row, and no Crystal host is spawned for the account.
+        assert!(!engine.supervisor.has_host("lsb-1"));
+        let session = engine.sessions.get("lsb-1").unwrap();
+        assert_eq!(session.lamp, AccountLamp::Error);
+        assert!(session.status_text.contains("missing-loader-for-test.exe"), "{}", session.status_text);
+        assert!(!session.external_live && session.external_pid.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

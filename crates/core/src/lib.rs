@@ -1,4 +1,5 @@
 pub mod backups;
+pub mod bootloader;
 pub mod companion;
 pub mod config;
 pub mod discord;
