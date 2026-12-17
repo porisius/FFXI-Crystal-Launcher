@@ -31,7 +31,8 @@ mod ffxiah;
 mod footprint;
 mod fsutil;
 mod gamepad;
-mod i18n;
+// The UI language and the progress model live in the platform-independent core.
+use crystal_core::i18n;
 mod installer;
 mod launch_log;
 mod game_log;
@@ -44,7 +45,7 @@ mod launcher_close;
 mod prereqs;
 mod settings_page;
 mod official_versions;
-mod operation;
+use crystal_core::operation;
 mod palette;
 mod patch;
 mod patch_watch;

@@ -44,7 +44,6 @@ jobs:
           workspaces: |
             . -> target
             crystal-loader -> target
-            crates/pol-auth -> target
 
       - name: Test the launcher
         run: cargo test --locked --workspace
@@ -52,10 +51,6 @@ jobs:
       - name: Test the 32-bit game host
         working-directory: crystal-loader
         run: cargo test --locked --target i686-pc-windows-msvc
-
-      - name: Test PlayOnline sign-in
-        working-directory: crates/pol-auth
-        run: cargo test --locked
 
       - name: Build the launcher as released (unsigned)
         shell: pwsh

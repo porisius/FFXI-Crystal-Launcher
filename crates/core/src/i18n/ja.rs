@@ -4,7 +4,7 @@
 //! Style: Microsoft Japanese UI conventions (no space between Japanese and
 //! Latin text, long-vowel mark on loanwords: コントローラー), and the official
 //! FFXI/PlayOnline terms where one exists (プレイオンライン, フレンドリスト).
-pub(super) static JA: &[(&str, &str)] = &[
+pub static JA: &[(&str, &str)] = &[
     (" are missing — FINAL FANTASY XI can't start without DirectPlay.", "がありません — DirectPlayがないとFINAL FANTASY XIを起動できません。"),
     (" are missing — parts of FINAL FANTASY XI won't work.", "がありません — FINAL FANTASY XIの一部の機能が動作しません。"),
     (" is missing — {consequence}", "がありません — {consequence}"),

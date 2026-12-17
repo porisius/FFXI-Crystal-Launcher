@@ -6,9 +6,22 @@ license = "GPL-3.0-only"
 publish = false
 description = "The parts of Crystal Launcher that run on any platform: FFXI's patch file lists, the patch protocol and its payloads."
 
+[features]
+# The UI language per thread, as in this crate's own tests: the app turns it on for its tests
+# (dev-dependencies), so tests running side by side can each use English or Japanese.
+test-language = []
+
 [dependencies]
 md5 = "=0.7.0"
 flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+# Cancellation wakes (operation::Operation::cancelled_wait).
+tokio = { version = "1", features = ["sync", "macros"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Globalization"] }
 
 [dev-dependencies]
 sha2 = "0.10"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time", "macros"] }

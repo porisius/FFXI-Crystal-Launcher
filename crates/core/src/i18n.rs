@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Write};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum Lang {
+pub enum Lang {
     #[default]
     #[serde(rename = "en")]
     En,
@@ -21,7 +21,7 @@ pub(crate) enum Lang {
 }
 
 impl Lang {
-    pub(crate) const ALL: [Lang; 2] = [Lang::En, Lang::Ja];
+    pub const ALL: [Lang; 2] = [Lang::En, Lang::Ja];
 }
 
 /// Each language is named in itself, whatever language is showing.
@@ -37,53 +37,53 @@ impl Display for Lang {
 // The view runs on one thread, so a plain atomic carries the language. Tests
 // run in parallel threads, so there each thread has its own and a test that
 // switches to Japanese cannot change another test's English text.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-language")))]
 static CURRENT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-#[cfg(test)]
+#[cfg(any(test, feature = "test-language"))]
 thread_local! {
     static CURRENT: std::cell::Cell<Lang> = const { std::cell::Cell::new(Lang::En) };
 }
 
-#[cfg(not(test))]
-pub(crate) fn set(lang: Lang) {
+#[cfg(not(any(test, feature = "test-language")))]
+pub fn set(lang: Lang) {
     CURRENT.store(lang as u8, std::sync::atomic::Ordering::Relaxed);
 }
-#[cfg(test)]
-pub(crate) fn set(lang: Lang) {
+#[cfg(any(test, feature = "test-language"))]
+pub fn set(lang: Lang) {
     CURRENT.with(|c| c.set(lang));
 }
 
-#[cfg(not(test))]
-pub(crate) fn current() -> Lang {
+#[cfg(not(any(test, feature = "test-language")))]
+pub fn current() -> Lang {
     match CURRENT.load(std::sync::atomic::Ordering::Relaxed) {
         1 => Lang::Ja,
         _ => Lang::En,
     }
 }
-#[cfg(test)]
-pub(crate) fn current() -> Lang {
+#[cfg(any(test, feature = "test-language"))]
+pub fn current() -> Lang {
     CURRENT.with(|c| c.get())
 }
 
 /// The UI text for `en` in the current language.
-pub(crate) fn t(en: &'static str) -> &'static str {
+pub fn t(en: &'static str) -> &'static str {
     lookup(current(), en)
 }
 
 /// `t` with `{name}` placeholders filled from `args`. A placeholder without an
 /// argument is left as written, so a mistake shows instead of vanishing.
-pub(crate) fn tf(en: &'static str, args: &[(&str, &dyn Display)]) -> String {
+pub fn tf(en: &'static str, args: &[(&str, &dyn Display)]) -> String {
     fill(t(en), args)
 }
 
 /// The text for `en` in `lang`, whatever language is showing. For reading
 /// back text made earlier in another language; UI code uses `t`.
-pub(crate) fn t_in(lang: Lang, en: &'static str) -> &'static str {
+pub fn t_in(lang: Lang, en: &'static str) -> &'static str {
     lookup(lang, en)
 }
 
 /// `tf` in `lang`, whatever language is showing.
-pub(crate) fn tf_in(lang: Lang, en: &'static str, args: &[(&str, &dyn Display)]) -> String {
+pub fn tf_in(lang: Lang, en: &'static str, args: &[(&str, &dyn Display)]) -> String {
     fill(lookup(lang, en), args)
 }
 
@@ -122,11 +122,22 @@ fn fill(template: &str, args: &[(&str, &dyn Display)]) -> String {
 
 /// The language a launcher without a saved choice starts in: Japanese when
 /// the Windows display language is Japanese, else English.
-pub(crate) fn system_default() -> Lang {
+#[cfg(windows)]
+pub fn system_default() -> Lang {
     const LANG_JAPANESE: u16 = 0x11;
     // The low 10 bits of a LANGID are the primary language.
     let id = unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() };
     if id & 0x3ff == LANG_JAPANESE { Lang::Ja } else { Lang::En }
+}
+
+/// The same elsewhere: Japanese when the locale (LC_ALL, LC_MESSAGES or LANG, the first set)
+/// is Japanese, else English.
+#[cfg(not(windows))]
+pub fn system_default() -> Lang {
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"].iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
+        .unwrap_or_default();
+    if locale.to_ascii_lowercase().starts_with("ja") { Lang::Ja } else { Lang::En }
 }
 
 #[cfg(test)]
@@ -200,7 +211,7 @@ mod tests {
     /// carries such a pair; the failure lists each with `file:line`.
     #[test]
     fn no_source_file_holds_doubly_encoded_text() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = &workspace_root();
         let mut files = Vec::new();
         for dir in ["src", "ui", "crystal-loader/src", "crates", "tools", "assets"] {
             text_files(&root.join(dir), &mut files);
@@ -259,11 +270,17 @@ mod tests {
         names
     }
 
-    /// Every `t("…")` / `tf("…")` key in `src`, with its first `file:line`.
+    /// The repository root: this crate is crates/core in it, the app is at the root.
+    fn workspace_root() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").canonicalize().unwrap()
+    }
+
+    /// Every `t("…")` / `tf("…")` key in the app's `src` and this crate's, with its first
+    /// `file:line`. The table here serves both.
     fn ui_strings() -> BTreeMap<String, String> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let root = workspace_root();
         let mut files = Vec::new();
-        rust_files(&root, &mut files);
+        for dir in ["src", "crates/core/src"] { rust_files(&root.join(dir), &mut files); }
         let mut keys = BTreeMap::new();
         for file in files {
             if file.ends_with(Path::new("i18n").join("ja.rs")) {
@@ -272,7 +289,7 @@ mod tests {
             let source = std::fs::read_to_string(&file).unwrap();
             let name = file.strip_prefix(&root).unwrap().display().to_string();
             for (key, line) in keys_in(&source) {
-                keys.entry(key).or_insert_with(|| format!("src\\{name}:{line}"));
+                keys.entry(key).or_insert_with(|| format!("{name}:{line}"));
             }
         }
         keys

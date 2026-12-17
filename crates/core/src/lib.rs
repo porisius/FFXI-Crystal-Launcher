@@ -6,8 +6,12 @@
 //! - `polp`: the PlayOnline patch protocol's frames.
 //! - `lz`: patch payload decoding (direct files and deltas).
 //! - `installer_baseline`: the files the official 2019 installer puts on a PC.
+//! - `i18n`: the UI language and its Japanese table (`t`, `tf`), for the app and this crate.
+//! - `operation`: progress, cancellation and the whole-update estimate.
 
+pub mod i18n;
 pub mod installer_baseline;
 pub mod lz;
 pub mod manifest;
+pub mod operation;
 pub mod polp;
