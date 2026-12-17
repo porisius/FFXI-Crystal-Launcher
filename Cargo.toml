@@ -25,6 +25,7 @@ femtovg = ["slint/renderer-femtovg"]
 software = ["slint/renderer-software"]
 
 [dependencies]
+crystal-core = { path = "crates/core" }
 imagecrate = { package = "image", version = "=0.25.8", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 sha2 = "0.10"
 ring = "=0.17.14"
@@ -81,6 +82,8 @@ slint-build = "=1.18.1"
 slint = { version = "=1.18.1", default-features = false, features = ["renderer-software"] }
 
 [workspace]
+# crates/core: the platform-independent core (crystal-core), used by this app and a Linux build.
+members = ["crates/core"]
 exclude = ["crystal-loader"]
 
 [profile.dev]

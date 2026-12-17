@@ -3,12 +3,11 @@
 //! Downloaded manifests describe desired files; only a verified transaction can
 //! advance patch.ver. Check never creates updater state or changes the install.
 mod download;
-mod lz;
-mod manifest;
 pub(crate) mod mirror;
-mod installer_baseline;
 mod scan_cache;
-pub(crate) mod polp;
+// FFXI's patch file lists, patch protocol and payloads live in the platform-independent core.
+use crystal_core::{installer_baseline, lz, manifest};
+pub(crate) use crystal_core::polp;
 #[cfg(test)]
 mod live_test;
 #[cfg(test)]

@@ -935,6 +935,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crystal-core"
+version = "1.2.9-lsb.1"
+dependencies = [
+ "flate2",
+ "md5",
+ "sha2",
+]
+
+[[package]]
 name = "cssparser"
 version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6552,6 +6561,7 @@ name = "xi-launcher"
 version = "1.2.9-lsb.1"
 dependencies = [
  "chrono",
+ "crystal-core",
  "embed-resource",
  "flate2",
  "futures-channel",

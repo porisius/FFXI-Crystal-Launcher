@@ -68,7 +68,7 @@ jobs:
             crystal-loader -> target
 
       - name: Test
-        run: cargo test --locked
+        run: cargo test --locked --workspace
 
       - name: Find the NSIS installer compiler
         id: nsis

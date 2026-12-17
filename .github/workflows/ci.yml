@@ -47,7 +47,7 @@ jobs:
             crates/pol-auth -> target
 
       - name: Test the launcher
-        run: cargo test --locked
+        run: cargo test --locked --workspace
 
       - name: Test the 32-bit game host
         working-directory: crystal-loader

@@ -6,21 +6,21 @@ use std::sync::OnceLock;
 
 #[derive(Clone, Copy)]
 struct Identity { len: u64, md5: [u8; 16] }
-pub(super) struct Baseline(HashMap<String, Identity>);
+pub struct Baseline(HashMap<String, Identity>);
 
 impl Baseline {
-    pub(super) fn matches(&self, path: &str, len: u64, md5: [u8; 16]) -> bool {
+    pub fn matches(&self, path: &str, len: u64, md5: [u8; 16]) -> bool {
         self.0.get(&path.replace('\\', "/").to_ascii_lowercase())
             .is_some_and(|identity| identity.len == len && identity.md5 == md5)
     }
     /// The same, from a file signature's length and MD5 word (`FileSig`): no need to read the file.
-    pub(super) fn matches_sig(&self, path: &str, len: u64, md5_word: i32) -> bool {
+    pub fn matches_sig(&self, path: &str, len: u64, md5_word: i32) -> bool {
         self.0.get(&path.replace('\\', "/").to_ascii_lowercase())
             .is_some_and(|identity| identity.len == len && i32::from_le_bytes([identity.md5[0], identity.md5[1], identity.md5[2], identity.md5[3]]) == md5_word)
     }
 }
 
-pub(super) fn load() -> Result<&'static Baseline, String> {
+pub fn load() -> Result<&'static Baseline, String> {
     static BASELINE: OnceLock<Result<Baseline, String>> = OnceLock::new();
     BASELINE.get_or_init(|| {
         let compressed = include_bytes!("fixtures/ffxi-us-2019-baseline.tsv.gz");
