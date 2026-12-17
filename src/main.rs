@@ -67,7 +67,8 @@ mod launcher_change;
 mod start_watch;
 mod startup_prefetch;
 mod startup_task;
-mod stock_socket;
+// Stock-shaped patch sockets live in the platform-independent core.
+use crystal_core::net as stock_socket;
 mod tick_gate;
 mod totp;
 mod tray;
@@ -6865,6 +6866,8 @@ async fn close_parks_now(workers: Vec<session_worker::ParkWorker>) -> Result<(),
 }
 
 fn main() {
+    // patch.ver's record keys come from the registry (crystal_core::patch_record).
+    crystal_core::patch_record::set_seed_source(patch::registry_patch_seeds);
     // Crystal runs elevated: DLLs it loads later come from System32 only, never from its own
     // folder or the working directory (the update helper too).
     unsafe {

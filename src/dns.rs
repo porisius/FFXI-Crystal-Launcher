@@ -13,12 +13,12 @@ use std::time::{Duration, Instant};
 /// env.dat's PATCH_SERVER_DOMAIN (pol-spec 06 §1.1); this is the US install's value. An EU or
 /// JP sign-in reads its own install's env.dat (`retail_region`): the official installers carry
 /// `pt008.pol.com` for EU too (`EU\env.dat`) and `pt004.pol.com` for Japan.
-pub(crate) const VIEWER_PATCH_HOST: &str = "pt008.pol.com";
+pub(crate) const VIEWER_PATCH_HOST: &str = crystal_core::product::VIEWER_PATCH_HOST;
 /// FFXI's patch host: the W20 at Play (:53001), the update prompt's idle connection, the
 /// file list and every download. app.dll's `pc%03d%s.pol.com` with title 1 and `W2U`; the
 /// same captures show a `pc001W2U.pol.com` query (this case) 0.2 s before each W20. Both
 /// names resolve to 124.150.156.107, the address `pc001.pol.com` (used before) has too.
-pub(crate) const GAME_PATCH_HOST: &str = "pc001W2U.pol.com";
+pub(crate) const GAME_PATCH_HOST: &str = crystal_core::product::GAME_PATCH_HOST;
 /// The same host as a Japanese Viewer names it. app.dll (one code base in the US, EU and JP
 /// builds) fills `pc%03d%s.pol.com` with the tag its picker gives for flag 966() (app
 /// 101b6d9d-101b6dc2, 1027b731): 966() is `region != 0` (set by 965), so US and EU get `W2U`
@@ -118,51 +118,8 @@ pub(crate) fn warm(host: &'static str) {
     let _ = host;
 }
 
-/// `host`'s IPv4 addresses through the system resolver and its cache, asking for A records
-/// only: getaddrinfo with AF_INET, as stock's lookups of its patch hosts were (captures
-/// 2026-10-13: every pt008.pol.com and pc001W2U.pol.com query was type A). std's and
-/// tokio's lookups use AF_UNSPEC, which on this machine sends an AAAA query beside each A
-/// query that stock never sends. An IPv4 literal resolves locally, without a query.
-pub(crate) fn resolve_a(host: &str, port: u16) -> std::io::Result<Vec<std::net::SocketAddrV4>> {
-    use windows_sys::Win32::Networking::WinSock::{FreeAddrInfoW, GetAddrInfoW, ADDRINFOW, AF_INET, IPPROTO_TCP, SOCKADDR_IN, SOCK_STREAM};
-    crate::stock_socket::startup();
-    let name = crate::win::wide(host);
-    // SAFETY: zero is a valid ADDRINFOW (all integers and null pointers).
-    let mut hints: ADDRINFOW = unsafe { std::mem::zeroed() };
-    hints.ai_family = AF_INET as i32;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    let mut list: *mut ADDRINFOW = std::ptr::null_mut();
-    // SAFETY: `name` is NUL-terminated and outlives the call; `list` is freed below.
-    let status = unsafe { GetAddrInfoW(name.as_ptr(), std::ptr::null(), &hints, &mut list) };
-    if status != 0 { return Err(std::io::Error::from_raw_os_error(status)); }
-    let mut found = Vec::new();
-    let mut at = list;
-    while !at.is_null() {
-        // SAFETY: a node of the list GetAddrInfoW returned, not yet freed.
-        let info = unsafe { &*at };
-        if info.ai_family == AF_INET as i32 && !info.ai_addr.is_null() && info.ai_addrlen >= std::mem::size_of::<SOCKADDR_IN>() {
-            // SAFETY: an AF_INET entry's address is a SOCKADDR_IN of ai_addrlen bytes.
-            let address = unsafe { &*(info.ai_addr as *const SOCKADDR_IN) };
-            // IN_ADDR is stored in network byte order.
-            let ip = Ipv4Addr::from(unsafe { address.sin_addr.S_un.S_addr }.to_ne_bytes());
-            found.push(std::net::SocketAddrV4::new(ip, port));
-        }
-        at = info.ai_next;
-    }
-    // SAFETY: the list GetAddrInfoW allocated, freed once.
-    unsafe { FreeAddrInfoW(list) };
-    if found.is_empty() { return Err(std::io::Error::from_raw_os_error(NO_RECORDS)); }
-    Ok(found)
-}
-
-/// `resolve_a` for a "host:port" server string.
-pub(crate) fn resolve_server(server: &str) -> std::io::Result<Vec<std::net::SocketAddrV4>> {
-    let (host, port) = server.rsplit_once(':')
-        .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{server}: no port")))?;
-    resolve_a(host, port)
-}
+// IPv4-only lookups (`resolve_a`, `resolve_server`) live in the platform-independent core.
+pub(crate) use crystal_core::net::{resolve_a, resolve_server};
 
 /// A fresh A lookup that skips the Windows DNS client cache (DnsQuery_W,
 /// DNS_TYPE_A, DNS_QUERY_BYPASS_CACHE), bounded by `limit` (the resolver's own

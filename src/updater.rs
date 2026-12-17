@@ -72,108 +72,46 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const MAX_BENCHMARK_CHECK_WORKERS: usize = 12;
 
-/// The two products the patch service knows, and everything that identifies one: its patch
-/// host and port (`53000 + product number`), its POLP tags, its registry title and record key,
-/// and its version-stamp rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Product { Ffxi, Viewer }
-impl Product {
-    fn label(self) -> &'static str {
-        match self { Self::Ffxi => t("FINAL FANTASY XI"), Self::Viewer => t("PlayOnline") }
-    }
-    /// The patch host stock looks up (`dns::GAME_PATCH_HOST`, `dns::VIEWER_PATCH_HOST`).
-    pub(crate) fn host(self) -> &'static str {
-        match self { Self::Ffxi => crate::dns::GAME_PATCH_HOST, Self::Viewer => crate::dns::VIEWER_PATCH_HOST }
-    }
-    /// W20 :53001, W2U :54000 (53000 + the product number).
-    pub(crate) fn port(self) -> u16 { 53000 + self.number() as u16 }
-    /// "host:port" (a test keeps it equal to `host()` and `port()`).
-    pub(crate) fn server(self) -> &'static str {
-        match self { Self::Ffxi => "pc001W2U.pol.com:53001", Self::Viewer => "pt008.pol.com:54000" }
-    }
-    /// The product id: the registry `Interface` value name and the POLP title tag.
-    pub(crate) fn title(self) -> &'static str {
-        match self { Self::Ffxi => "0001", Self::Viewer => "1000" }
-    }
-    /// The product number (1 FFXI, 1000 the Viewer): the port offset and the record-key addend.
-    pub(crate) fn number(self) -> u64 {
-        match self { Self::Ffxi => 1, Self::Viewer => 1000 }
-    }
-    pub(crate) fn tags(self) -> polp::Tags {
-        polp::Tags { platform: match self { Self::Ffxi => *b"W20\0", Self::Viewer => *b"W2U\0" },
-            title: match self { Self::Ffxi => *b"0001", Self::Viewer => *b"1000" } }
-    }
-    /// The stock 88-byte version frame carrying `installed` (empty only for a fresh install).
-    pub(crate) fn request(self, installed: &str) -> Vec<u8> {
-        polp::version(&self.tags(), installed.as_bytes())
-    }
-    pub(crate) fn discovery(self) -> crate::discovery::Product {
-        match self { Self::Ffxi => crate::discovery::Product::Ffxi, Self::Viewer => crate::discovery::Product::PlayOnline }
-    }
-    /// A version stamp of this product: FFXI `30260904_1` (8 digits starting 3, decimal
-    /// revision), the Viewer `20110829_E` (8 digits starting 2, up to 16 letters or digits).
-    pub(crate) fn valid_stamp(self, version: &str) -> bool {
-        version.split_once('_').is_some_and(|(date, revision)| {
-            date.len() == 8 && date.bytes().all(|b| b.is_ascii_digit()) && !revision.is_empty()
-                && match self {
-                    Self::Ffxi => date.starts_with('3') && revision.bytes().all(|b| b.is_ascii_digit()),
-                    Self::Viewer => date.starts_with('2') && revision.len() <= 16 && revision.bytes().all(|b| b.is_ascii_alphanumeric()),
-                }
-        })
-    }
-    /// The newest stamp in `manifest` (validated: every stamp is this product's).
-    fn latest_stamp(self, manifest: &Manifest) -> Option<&str> {
-        manifest.files.iter().flat_map(|h| &h.versions).map(|v| v.stamp.as_str()).max_by_key(|s| self.stamp_order(s))
-    }
-    /// A stamp's place in time (date, then revision), `None` when it is not this product's.
-    /// Viewer revisions are hexadecimal digits in the live manifest.
-    pub(crate) fn stamp_order(self, stamp: &str) -> Option<(u64, u64)> {
-        if !self.valid_stamp(stamp) { return None; }
-        let (date, revision) = stamp.split_once('_')?;
-        let radix = match self { Self::Ffxi => 10, Self::Viewer => 16 };
-        Some((date.parse().ok()?, u64::from_str_radix(revision, radix).ok()?))
-    }
-    /// Whether an update from `installed` changes `history`: its current version is newer
-    /// than the installed one. Without an installed version every file counts as changed.
-    fn changed_since(self, installed: Option<&str>, history: &FileHistory) -> bool {
-        match installed.and_then(|version| self.stamp_order(version)) {
-            Some(base) => self.stamp_order(&history.current().stamp).is_none_or(|stamp| stamp > base),
-            None => true,
-        }
-    }
-    fn parse_manifest(self, text: &str) -> Result<Manifest, String> {
-        match self { Self::Ffxi => manifest::parse(text), Self::Viewer => manifest::parse_viewer(text) }
-    }
-    fn deployment(self, root: &Path, manifest: Manifest) -> Result<Manifest, String> {
-        if self == Self::Ffxi { return Ok(manifest); }
-        let mut files = Vec::new();
-        for mut history in manifest.files {
-            let lower = history.path.to_ascii_lowercase();
-            // The same region=1 filter used by app.dll for PlayOnlineUS.
-            if lower.starts_with("eu/") || matches!(lower.as_str(),
-                "patchfiles/playonlineviewer/viewer/com/appeu.dll" |
-                "patchfiles/playonlineviewer/viewer/com/polcoreeu.dll") { continue; }
-            if lower.starts_with("patchfiles/") {
-                let target = match lower.as_str() {
-                    "patchfiles/playonlineviewer/viewer/com/app.dll" => "viewer/com/app.dll",
-                    "patchfiles/playonlineviewer/viewer/com/polcore.dll" => "viewer/com/polcore.dll",
-                    _ => return Err(tf("Unsafe patch path {path}", &[("path", &history.path)])),
-                };
-                // A stock updater may have left a pending staged DLL. Keep it
-                // in sync so the next official Viewer cannot copy an old DLL
-                // over Crystal's verified deployment. Its absence is normal.
-                if confined(root, &history.path)?.is_file() { files.push(history.clone()); }
-                history.path = target.into();
-                history.optional = false;
-            }
-            if history.optional && !confined(root, &history.path)?.is_file() { continue; }
-            files.push(history);
-        }
-        let manifest = Manifest { files };
-        validate_manifest_for(self, &manifest)?;
-        Ok(manifest)
-    }
+// FFXI and the PlayOnline Viewer as the patch service knows them (platform-independent core).
+pub(crate) use crystal_core::product::Product;
+
+/// The app's install discovery for `product` (`crate::discovery`).
+pub(crate) fn discovery_product(product: Product) -> crate::discovery::Product {
+    match product { Product::Ffxi => crate::discovery::Product::Ffxi, Product::Viewer => crate::discovery::Product::PlayOnline }
 }
+
+/// The files of `manifest` that `product`'s update deploys in `root`: FFXI's as listed; for the
+/// Viewer, the US components only, with staged DLLs redirected to where they run.
+fn deployment(product: Product, root: &Path, manifest: Manifest) -> Result<Manifest, String> {
+    if product == Product::Ffxi { return Ok(manifest); }
+    let mut files = Vec::new();
+    for mut history in manifest.files {
+        let lower = history.path.to_ascii_lowercase();
+        // The same region=1 filter used by app.dll for PlayOnlineUS.
+        if lower.starts_with("eu/") || matches!(lower.as_str(),
+            "patchfiles/playonlineviewer/viewer/com/appeu.dll" |
+            "patchfiles/playonlineviewer/viewer/com/polcoreeu.dll") { continue; }
+        if lower.starts_with("patchfiles/") {
+            let target = match lower.as_str() {
+                "patchfiles/playonlineviewer/viewer/com/app.dll" => "viewer/com/app.dll",
+                "patchfiles/playonlineviewer/viewer/com/polcore.dll" => "viewer/com/polcore.dll",
+                _ => return Err(tf("Unsafe patch path {path}", &[("path", &history.path)])),
+            };
+            // A stock updater may have left a pending staged DLL. Keep it
+            // in sync so the next official Viewer cannot copy an old DLL
+            // over Crystal's verified deployment. Its absence is normal.
+            if confined(root, &history.path)?.is_file() { files.push(history.clone()); }
+            history.path = target.into();
+            history.optional = false;
+        }
+        if history.optional && !confined(root, &history.path)?.is_file() { continue; }
+        files.push(history);
+    }
+    let manifest = Manifest { files };
+    validate_manifest_for(product, &manifest)?;
+    Ok(manifest)
+}
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -461,7 +399,7 @@ async fn prepare_with(product: Product, install: PathBuf, mode: Mode, operation:
             None => (version, text, manifest),
         }
     };
-    let manifest = product.deployment(&root, manifest)?;
+    let manifest = deployment(product, &root, manifest)?;
     operation.progress(Stage::Manifest, 1, 1, tf("{count} files, version {version}",
         &[("count", &manifest.files.len()), ("version", &version)]));
     let scan_root = root.clone(); let scan_operation = operation.clone();

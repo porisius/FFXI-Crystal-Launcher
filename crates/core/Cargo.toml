@@ -10,6 +10,8 @@ description = "The parts of Crystal Launcher that run on any platform: FFXI's pa
 # The UI language per thread, as in this crate's own tests: the app turns it on for its tests
 # (dev-dependencies), so tests running side by side can each use English or Japanese.
 test-language = []
+# Test-only counters the app's tests read (net::OPENED: sockets opened on this thread).
+test-support = []
 
 [dependencies]
 md5 = "=0.7.0"
@@ -19,7 +21,7 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["sync", "macros"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Globalization", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "=0.61.2", features = ["Win32_Globalization", "Win32_Storage_FileSystem", "Win32_Networking_WinSock"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

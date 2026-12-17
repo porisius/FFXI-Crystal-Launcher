@@ -21,7 +21,7 @@ fn official_viewer_manifest_projects_us_components_and_existing_staging() {
         let staged = root.join(format!("patchfiles/PlayOnlineViewer/viewer/com/{name}"));
         fs::create_dir_all(staged.parent().unwrap()).unwrap(); fs::write(staged, b"old staged dll").unwrap();
     }
-    let projected = Product::Viewer.deployment(&root, raw.clone()).unwrap();
+    let projected = deployment(Product::Viewer, &root, raw.clone()).unwrap();
     assert!(!projected.files.iter().any(|h| h.path.starts_with("EU/") || h.path.contains("EU.dll")));
     for name in ["app.dll", "polcore.dll"] {
         let live = projected.files.iter().find(|h| h.path == format!("viewer/com/{name}")).unwrap();
@@ -33,7 +33,7 @@ fn official_viewer_manifest_projects_us_components_and_existing_staging() {
         assert!(projected.files.iter().any(|h| h.path == path), "Required official payload {path}");
     }
     fs::remove_dir_all(root.join("patchfiles")).unwrap();
-    let no_staging = Product::Viewer.deployment(&root, raw).unwrap();
+    let no_staging = deployment(Product::Viewer, &root, raw).unwrap();
     assert!(!no_staging.files.iter().any(|h| h.path.starts_with("patchfiles/")));
     assert_eq!(projected.files.len(), no_staging.files.len() + 2);
     fs::remove_dir_all(root).unwrap();
@@ -57,9 +57,9 @@ fn optional_viewer_files_follow_stock_absence_rules() {
     let required = history(Product::Viewer, "pol.exe", b"required");
     let mut optional = history(Product::Viewer, "optional.bin", b"optional"); optional.optional = true;
     let manifest = Manifest { files: vec![required, optional] };
-    assert_eq!(Product::Viewer.deployment(&root, manifest.clone()).unwrap().files.len(), 1);
+    assert_eq!(deployment(Product::Viewer, &root, manifest.clone()).unwrap().files.len(), 1);
     fs::write(root.join("optional.bin"), b"old").unwrap();
-    assert_eq!(Product::Viewer.deployment(&root, manifest).unwrap().files.len(), 2);
+    assert_eq!(deployment(Product::Viewer, &root, manifest).unwrap().files.len(), 2);
     fs::remove_dir_all(root).unwrap();
 }
 

@@ -79,7 +79,7 @@ slint-build = "=1.18.1"
 
 [dev-dependencies]
 # The UI language per thread in tests (crystal_core::i18n), as it was in this crate.
-crystal-core = { path = "crates/core", features = ["test-language"] }
+crystal-core = { path = "crates/core", features = ["test-language", "test-support"] }
 # The headless test window (slint_host::sync::headless) draws with the software renderer.
 slint = { version = "=1.18.1", default-features = false, features = ["renderer-software"] }
 
