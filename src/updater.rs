@@ -408,7 +408,7 @@ async fn prepare_with(product: Product, install: PathBuf, mode: Mode, operation:
         // update wrote) and never contacts Square Enix: stock has no such request.
         operation.progress(Stage::Manifest, 0, 1, t("Reading the installed file list"));
         let Some(text) = read_installed_list(&root)? else {
-            let report = Report { summary: t("No installed file list (patch.cfg) to compare with yet, so nothing was checked. Press Update or use Repair files.").into(),
+            let report = Report { summary: t("New installation: there is no file list (patch.cfg) to check against until it is first updated. Press Update to bring it up to date.").into(),
                 ..Default::default() };
             return Ok(PreparedUpdate { product, root, _lock: lock, mode, report, manifest: Manifest::default(),
                 text: Vec::new(), planned: Vec::new(), seed: None, server: server.into(), full_scan: false });

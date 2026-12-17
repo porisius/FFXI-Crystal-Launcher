@@ -163,8 +163,12 @@ impl WholeUpdate {
         self.last_activity = now;
     }
     fn remaining(&self, progress: &Progress, step_eta: Option<Duration>) -> Option<Duration> {
-        // What follows is not known yet: no estimate rather than "nothing left" (99%).
-        self.planned_remaining(progress, step_eta).filter(|remaining| !(self.more && remaining.is_zero()))
+        // Another component's work follows (FFXI's after PlayOnline's): the work planned so far is
+        // only part of the update, so no estimate yet. An estimate from it alone (PlayOnline's few
+        // seconds after a long file check) would lock the whole bar near the end (89-97%), and
+        // the bar never goes back.
+        if self.more { return None; }
+        self.planned_remaining(progress, step_eta)
     }
     fn planned_remaining(&self, progress: &Progress, step_eta: Option<Duration>) -> Option<Duration> {
         match self.stage {
@@ -534,8 +538,9 @@ mod tests {
         assert_eq!(complete.fraction, Some(1.0));
     }
 
-    /// PlayOnline's update done with FFXI's still to scan: no 99% and no "Finalizing" while
-    /// FFXI's files are checked; FFXI's own plan then carries the estimate on.
+    /// PlayOnline's update with FFXI's still to come: no estimate from PlayOnline's few seconds
+    /// (which would lock the bar near the end), none while FFXI's files are checked; FFXI's own
+    /// plan then starts the estimate, from the whole time spent so far.
     #[test]
     fn a_following_component_keeps_the_estimate_open_after_the_first_ones_work() {
         let start = Instant::now();
@@ -543,22 +548,23 @@ mod tests {
         update.more = true;
         update.disk.record(100, Duration::from_secs(10));
         update.plan(0, 0, 0, 100, start);
-        update.observe(Stage::Verify, true, start + Duration::from_secs(5));
-        let verifying = update.snapshot(start + Duration::from_secs(5), &progress(Stage::Verify, 50, 100), None);
-        assert_eq!(verifying.remaining, Some(Duration::from_secs(10)));
-        let before = verifying.fraction.unwrap();
-        update.credit(UpdateWork::Verify, 100, None, start + Duration::from_secs(15));
-        update.observe(Stage::Check, true, start + Duration::from_secs(16));
-        let scanning = update.snapshot(start + Duration::from_secs(16), &progress(Stage::Check, 41_946, 49_427), None);
+        update.observe(Stage::Verify, true, start + Duration::from_secs(60));
+        let verifying = update.snapshot(start + Duration::from_secs(60), &progress(Stage::Verify, 50, 100), None);
+        assert_eq!(verifying.remaining, None, "PlayOnline's share alone says nothing about the whole");
+        assert_eq!(verifying.fraction, None, "no near-complete bar after a long file check");
+        update.credit(UpdateWork::Verify, 100, None, start + Duration::from_secs(61));
+        update.observe(Stage::Check, true, start + Duration::from_secs(62));
+        let scanning = update.snapshot(start + Duration::from_secs(62), &progress(Stage::Check, 41_946, 49_427), None);
         assert_eq!(scanning.remaining, None, "FFXI's share is not known yet");
-        assert_eq!(scanning.fraction, Some(before), "held, not 99%");
-        assert!(scanning.remaining_percent().unwrap() > 1);
+        assert_eq!(scanning.fraction, None);
         update.more = false;
-        update.plan(0, 0, 0, 100, start + Duration::from_secs(20));
-        update.observe(Stage::Verify, true, start + Duration::from_secs(20));
-        let game = update.snapshot(start + Duration::from_secs(20), &progress(Stage::Verify, 0, 100), None);
-        assert_eq!(game.remaining, Some(Duration::from_secs(10)));
-        assert!(game.fraction.unwrap() >= before && game.fraction.unwrap() < 0.99);
+        // FFXI's plan: 600 s of verification ahead after 120 s spent.
+        update.plan(0, 0, 0, 6_000, start + Duration::from_secs(120));
+        update.observe(Stage::Verify, true, start + Duration::from_secs(120));
+        let game = update.snapshot(start + Duration::from_secs(120), &progress(Stage::Verify, 0, 6_000), None);
+        assert_eq!(game.remaining, Some(Duration::from_secs(600)));
+        let fraction = game.fraction.unwrap();
+        assert!(fraction > 0.1 && fraction < 0.2, "120 s of 720: {fraction}");
     }
 
     #[test]
