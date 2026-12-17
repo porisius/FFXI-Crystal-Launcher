@@ -421,8 +421,25 @@ pub(crate) fn size(bytes: u64) -> String {
     else { format!("{} KB", bytes.div_ceil(1024)) }
 }
 
-/// Uploads the files `scope` covers that the server's mirror doesn't have yet. Only files whose
-/// bytes are the official version are sent; others are listed in the summary.
+/// Files uploaded at once. The server stores one piece at a time, so more mostly adds waiting.
+const UPLOAD_WORKERS: usize = 4;
+/// Memory held by files read for uploading, in MiB: a large file takes all of it.
+const UPLOAD_BUDGET_MIB: u32 = 256;
+
+/// How one file's upload ended.
+enum Sent {
+    Uploaded(u64),
+    /// Not the official version on this PC: not sent.
+    Skipped(String),
+    Failed(String),
+    /// Cancelled, or the server refuses every upload, before this one started.
+    NotStarted,
+}
+
+/// Uploads the files `scope` covers that the server's mirror doesn't have yet, `UPLOAD_WORKERS` at
+/// a time over one client's connections. Only files whose bytes are the official version are sent;
+/// others are listed in the summary. A file that still fails after its retries is listed too and
+/// the rest go on, unless the server refuses everything alike (token, no admin API, mirror off).
 async fn upload_mirror(login: Login, game: PathBuf, scope: UploadScope, progress: Arc<Uploading>) -> Result<String, String> {
     progress.phase("Reading this PC's installed file list…");
     let plan_game = game.clone();
@@ -432,10 +449,11 @@ async fn upload_mirror(login: Login, game: PathBuf, scope: UploadScope, progress
     if files.is_empty() {
         return Ok(format!("Nothing to upload: no files in {version}'s list are new for this choice."));
     }
+    let client = server_admin::admin_client()?;
     progress.phase("Asking the server which files it already has…");
     let mut seen = HashSet::new();
     let names: Vec<String> = files.iter().filter(|file| seen.insert(file.name.clone())).map(|file| file.name.clone()).collect();
-    let missing: HashSet<String> = server_admin::mirror_missing(&login, &names).await?.into_iter().collect();
+    let missing: HashSet<String> = server_admin::mirror_missing(&client, &login, &names).await?.into_iter().collect();
     let mut queued = HashSet::new();
     let todo: Vec<_> = files.into_iter().filter(|file| missing.contains(&file.name) && queued.insert(file.name.clone())).collect();
     let already = names.len() - todo.len();
@@ -443,33 +461,90 @@ async fn upload_mirror(login: Login, game: PathBuf, scope: UploadScope, progress
     progress.bytes_total.store(todo.iter().map(|file| file.len).sum(), Ordering::Relaxed);
     progress.phase("");
 
-    let (mut uploaded, mut bytes, mut skipped) = (0u64, 0u64, Vec::new());
+    let login = Arc::new(login);
+    let workers = Arc::new(tokio::sync::Semaphore::new(UPLOAD_WORKERS));
+    let budget = Arc::new(tokio::sync::Semaphore::new(UPLOAD_BUDGET_MIB as usize));
+    // Why the server refuses every upload, once one shows it: nothing more is started.
+    let fatal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let mut uploads = tokio::task::JoinSet::new();
     for file in todo {
-        if progress.cancelled.load(Ordering::Relaxed) {
-            return Err(format!("Stopped after {uploaded} files ({}). Upload again to send the rest.", size(bytes)));
-        }
-        let (read_game, read_file) = (game.clone(), file.clone());
-        let data = tokio::task::spawn_blocking(move || mirror::read_upload(&read_game, &read_file))
-            .await
-            .map_err(|_| "Reading a game file stopped unexpectedly.".to_owned())?;
-        match data {
-            Ok(data) => {
-                server_admin::mirror_upload(&login, &file.name, &data, |sent| {
-                    progress.bytes_done.fetch_add(sent, Ordering::Relaxed);
-                }).await.map_err(|error| format!("{}: {error}", file.path))?;
+        let (client, login, game, progress) = (client.clone(), login.clone(), game.clone(), progress.clone());
+        let (workers, budget, fatal) = (workers.clone(), budget.clone(), fatal.clone());
+        uploads.spawn(async move {
+            let Ok(_worker) = workers.acquire_owned().await else { return Sent::NotStarted };
+            let mib = u32::try_from(file.len.div_ceil(1 << 20)).unwrap_or(u32::MAX).clamp(1, UPLOAD_BUDGET_MIB);
+            let Ok(_memory) = budget.acquire_many_owned(mib).await else { return Sent::NotStarted };
+            let stop = progress.cancelled.load(Ordering::Relaxed) || fatal.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+            if stop {
+                return Sent::NotStarted;
+            }
+            let read_file = file.clone();
+            let data = match tokio::task::spawn_blocking(move || mirror::read_upload(&game, &read_file)).await {
+                Ok(data) => data,
+                Err(_) => Err(format!("{}: reading it stopped unexpectedly", file.path)),
+            };
+            let outcome = match data {
+                Ok(data) => {
+                    let result = server_admin::mirror_upload(&client, &login, &file.name, &data, |delta| {
+                        if delta >= 0 {
+                            progress.bytes_done.fetch_add(delta as u64, Ordering::Relaxed);
+                        } else {
+                            progress.bytes_done.fetch_sub(delta.unsigned_abs(), Ordering::Relaxed);
+                        }
+                    })
+                    .await;
+                    match result {
+                        Ok(()) => Sent::Uploaded(file.len),
+                        Err(error) => {
+                            let everything = matches!(error.status, Some(401 | 404))
+                                || (error.status == Some(409)
+                                    && error.server_error.as_deref().is_some_and(|e| e.contains("mirror is off")));
+                            if everything {
+                                fatal.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| error.message.clone());
+                            }
+                            progress.bytes_done.fetch_add(file.len, Ordering::Relaxed);
+                            Sent::Failed(format!("{}: {}", file.path, error.message))
+                        }
+                    }
+                }
+                Err(error) => {
+                    progress.bytes_done.fetch_add(file.len, Ordering::Relaxed);
+                    Sent::Skipped(error)
+                }
+            };
+            progress.files_done.fetch_add(1, Ordering::Relaxed);
+            outcome
+        });
+    }
+
+    let (mut uploaded, mut bytes, mut not_started) = (0u64, 0u64, 0u64);
+    let (mut skipped, mut failed) = (Vec::new(), Vec::new());
+    while let Some(joined) = uploads.join_next().await {
+        match joined {
+            Ok(Sent::Uploaded(len)) => {
                 uploaded += 1;
-                bytes += file.len;
+                bytes += len;
             }
-            Err(error) => {
-                progress.bytes_done.fetch_add(file.len, Ordering::Relaxed);
-                skipped.push(error);
-            }
+            Ok(Sent::Skipped(error)) => skipped.push(error),
+            Ok(Sent::Failed(error)) => failed.push(error),
+            Ok(Sent::NotStarted) => not_started += 1,
+            Err(_) => failed.push("An upload stopped unexpectedly".to_owned()),
         }
-        progress.files_done.fetch_add(1, Ordering::Relaxed);
+    }
+    let fatal = fatal.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(error) = fatal {
+        return Err(format!("{error} Uploaded {uploaded} files ({}) before stopping.", size(bytes)));
+    }
+    if not_started > 0 && progress.cancelled.load(Ordering::Relaxed) {
+        return Err(format!("Stopped after {uploaded} files ({}). Upload again to send the rest.", size(bytes)));
     }
     let mut summary = format!("Uploaded {uploaded} files ({}) from {version}; {already} were already on the server.", size(bytes));
     if let Some(first) = skipped.first() {
         summary.push_str(&format!(" Skipped {}: {first}{}.", skipped.len(), if skipped.len() > 1 { ", …" } else { "" }));
+    }
+    if let Some(first) = failed.first() {
+        summary.push_str(&format!(" {} failed: {first}{}. Upload again to retry them.", failed.len(), if failed.len() > 1 { ", …" } else { "" }));
+        return Err(summary);
     }
     Ok(summary)
 }

@@ -144,26 +144,52 @@ pub(crate) fn admin_url(host: &str, path: &str) -> Result<reqwest::Url, String> 
 
 const REPLY_LIMIT: usize = 1024 * 1024;
 
-async fn call(
+/// A failed admin request.
+pub(crate) struct CallError {
+    /// What to tell the user.
+    pub message: String,
+    /// The HTTP status, when the server (or the web server in front of it) answered.
+    pub status: Option<u16>,
+    /// The server's own `error` text, when it gave one.
+    pub server_error: Option<String>,
+    /// Trying again shortly may work: no answer in time, cut off, throttled or briefly unavailable.
+    pub transient: bool,
+}
+
+/// A client for admin requests. One made for a job of many requests (a mirror upload) reuses its
+/// connections and TLS sessions across them; `call` makes one per request.
+pub(crate) fn admin_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .user_agent(concat!("CrystalLauncher/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+async fn call(login: &Login, method: reqwest::Method, path: &str, body: Option<Vec<u8>>, timeout: Duration) -> Result<Vec<u8>, String> {
+    let client = admin_client()?;
+    send(&client, login, method, path, body, timeout).await.map_err(|error| error.message)
+}
+
+async fn send(
+    client: &reqwest::Client,
     login: &Login,
     method: reqwest::Method,
     path: &str,
     body: Option<Vec<u8>>,
     timeout: Duration,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, CallError> {
+    fn failed(message: String, status: Option<u16>, server_error: Option<String>, transient: bool) -> CallError {
+        CallError { message, status, server_error, transient }
+    }
     let (path, query) = path.split_once('?').map_or((path, None), |(path, query)| (path, Some(query)));
-    let mut url = admin_url(&login.host, path)?;
+    let mut url = admin_url(&login.host, path).map_err(|message| failed(message, None, None, false))?;
     url.set_query(query);
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(timeout)
-        .user_agent(concat!("CrystalLauncher/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| e.to_string())?;
     let mut request = client
         .request(method, url)
+        .timeout(timeout)
         .bearer_auth(&login.token)
         .header(reqwest::header::CONTENT_TYPE, "application/json");
     if let Some(body) = body {
@@ -171,30 +197,38 @@ async fn call(
     }
     let response = request.send().await.map_err(|error| {
         if error.is_timeout() {
-            format!("{} did not answer in time.", login.host)
+            failed(format!("{} did not answer in time.", login.host), None, None, true)
         } else {
-            format!("Could not reach {}.", login.host)
+            failed(format!("Could not reach {}.", login.host), None, None, true)
         }
     })?;
     let status = response.status();
-    let bytes = response.bytes().await.map_err(|_| format!("The answer from {} was cut off.", login.host))?;
+    let code = status.as_u16();
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|_| failed(format!("The answer from {} was cut off.", login.host), Some(code), None, true))?;
     if bytes.len() > REPLY_LIMIT {
-        return Err(format!("The answer from {} is larger than expected.", login.host));
+        return Err(failed(format!("The answer from {} is larger than expected.", login.host), Some(code), None, false));
     }
     if status.is_success() {
         return Ok(bytes.to_vec());
     }
-    Err(match status.as_u16() {
+    let server_error = serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|v| v["error"].as_str().map(str::to_owned));
+    let message = match code {
         401 => "The server refused the admin token. Check launcher.ADMIN_TOKEN on the server.".to_owned(),
         404 => format!(
             "{} has no admin API: set launcher.ADMIN_TOKEN and restart xi_world, and add the admin location to nginx.",
             login.host
         ),
-        _ => match serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|v| v["error"].as_str().map(str::to_owned)) {
+        429 => format!("{} is limiting requests (HTTP 429): raise the admin API's rate limit in nginx.", login.host),
+        _ => match &server_error {
             Some(error) => format!("The server refused it: {error}."),
             None => format!("{} answered {status}.", login.host),
         },
-    })
+    };
+    // 429: rate limited; 502-504: xi_world restarting or the web server busy.
+    Err(failed(message, Some(code), server_error, matches!(code, 429 | 502 | 503 | 504)))
 }
 
 fn parse_status(bytes: &[u8]) -> Result<Status, String> {
@@ -254,31 +288,65 @@ pub(crate) async fn upload_verify(login: Login, client_version: String, manifest
 const MIRROR_PIECE: usize = 32 * 1024 * 1024;
 
 /// Which of `names` the server's mirror doesn't have yet.
-pub(crate) async fn mirror_missing(login: &Login, names: &[String]) -> Result<Vec<String>, String> {
+pub(crate) async fn mirror_missing(client: &reqwest::Client, login: &Login, names: &[String]) -> Result<Vec<String>, String> {
     #[derive(Deserialize)]
     struct Missing { missing: Vec<String> }
     let mut missing = Vec::new();
     for batch in names.chunks(4096) {
         let body = serde_json::to_vec(&serde_json::json!({ "objects": batch })).map_err(|e| e.to_string())?;
-        let reply = call(login, reqwest::Method::POST, "mirror/missing", Some(body), Duration::from_secs(60)).await?;
+        let reply = send(client, login, reqwest::Method::POST, "mirror/missing", Some(body), Duration::from_secs(60))
+            .await
+            .map_err(|error| error.message)?;
         let parsed: Missing = serde_json::from_slice(&reply).map_err(|e| format!("The server's answer could not be read: {e}."))?;
         missing.extend(parsed.missing);
     }
     Ok(missing)
 }
 
-/// Sends one file to the mirror as `name`, piece by piece from the start; `sent` gets each
-/// piece's length. The server checks the whole file against its name before keeping it.
-pub(crate) async fn mirror_upload(login: &Login, name: &str, data: &[u8], mut sent: impl FnMut(u64)) -> Result<(), String> {
-    if data.is_empty() {
-        return call(login, reqwest::Method::PUT, &format!("mirror/objects/{name}?offset=0"), Some(Vec::new()), Duration::from_secs(60)).await.map(|_| ());
+/// Attempts per file before it counts as failed, waiting 1, 2, 4 and 8 s between them.
+const MIRROR_ATTEMPTS: u32 = 5;
+
+/// Sends one file to the mirror as `name`, piece by piece from the start. `sent` gets each piece's
+/// length as it lands, and minus what was credited when an attempt is abandoned. A throttled, busy
+/// or interrupted request starts the file over after a pause: the server keeps a partial file only
+/// until it's complete, and checks the whole file against its name before keeping it.
+pub(crate) async fn mirror_upload(
+    client: &reqwest::Client,
+    login: &Login,
+    name: &str,
+    data: &[u8],
+    mut sent: impl FnMut(i64),
+) -> Result<(), CallError> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let mut credited = 0i64;
+        let result = async {
+            if data.is_empty() {
+                let path = format!("mirror/objects/{name}?offset=0");
+                return send(client, login, reqwest::Method::PUT, &path, Some(Vec::new()), Duration::from_secs(60)).await.map(|_| ());
+            }
+            for (index, piece) in data.chunks(MIRROR_PIECE).enumerate() {
+                let path = format!("mirror/objects/{name}?offset={}", index * MIRROR_PIECE);
+                send(client, login, reqwest::Method::PUT, &path, Some(piece.to_vec()), Duration::from_secs(300)).await?;
+                sent(piece.len() as i64);
+                credited += piece.len() as i64;
+            }
+            Ok::<(), CallError>(())
+        }
+        .await;
+        let Err(error) = result else { return Ok(()) };
+        if credited > 0 {
+            sent(-credited);
+        }
+        // 409 "expected offset": a piece of an earlier attempt landed after all, so start over.
+        let offset_mismatch =
+            error.status == Some(409) && error.server_error.as_deref().is_some_and(|e| e.starts_with("expected offset"));
+        if attempt >= MIRROR_ATTEMPTS || !(error.transient || offset_mismatch) {
+            return Err(error);
+        }
+        tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))).await;
     }
-    for (index, piece) in data.chunks(MIRROR_PIECE).enumerate() {
-        let offset = index * MIRROR_PIECE;
-        call(login, reqwest::Method::PUT, &format!("mirror/objects/{name}?offset={offset}"), Some(piece.to_vec()), Duration::from_secs(300)).await?;
-        sent(piece.len() as u64);
-    }
-    Ok(())
 }
 
 // ---- verification manifest ----
