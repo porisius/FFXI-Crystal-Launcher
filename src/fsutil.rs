@@ -5,7 +5,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 /// Which step of [`write_atomic`] failed. The previous file is intact either way.
 #[derive(Debug)]
@@ -54,40 +53,10 @@ impl Drop for Staged {
     fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
 }
 
-/// Replaces `target` with the flushed file `source` in one step, writing the rename through.
-/// A scanner or reader without delete sharing may hold the target for a moment, so access and
-/// sharing failures are retried for up to 150 ms; any other failure returns at once. The
-/// previous `target` is kept whenever this fails.
+/// Replaces `target` with the flushed file `source` in one step, writing the rename through;
+/// the previous `target` is kept whenever this fails (`crystal_core::sys::replace`).
 pub(crate) fn replace(source: &Path, target: &Path) -> io::Result<()> {
-    use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    };
-    let wide_path = |path: &Path| -> io::Result<Vec<u16>> {
-        let name = path.file_name()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing file name"))?;
-        let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        // Canonicalizing supplies the extended drive/UNC prefix for long paths. Only the
-        // parent is resolved: the target need not exist, and replacing a link must replace
-        // that directory entry rather than what it points to.
-        Ok(crate::win::wide_path(&fs::canonicalize(parent)?.join(name)))
-    };
-    let source = wide_path(source)?;
-    let target = wide_path(target)?;
-    let deadline = Instant::now() + Duration::from_millis(150);
-    let mut pause = Duration::from_millis(5);
-    loop {
-        // SAFETY: both NUL-terminated buffers live through the synchronous call.
-        if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } != 0 {
-            return Ok(());
-        }
-        let error = io::Error::last_os_error();
-        // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
-        if !matches!(error.raw_os_error(), Some(5 | 32 | 33)) || Instant::now() >= deadline {
-            return Err(error);
-        }
-        std::thread::sleep(pause.min(deadline.saturating_duration_since(Instant::now())));
-        pause = (pause * 2).min(Duration::from_millis(20));
-    }
+    crystal_core::sys::replace(source, target)
 }
 
 #[cfg(test)]

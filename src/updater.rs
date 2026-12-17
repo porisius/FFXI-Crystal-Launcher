@@ -653,10 +653,9 @@ impl Staged {
 /// read-shared for at most its exchange (`patch::CHECK_TIMEOUT`) plus the record read.
 const PLAY_LOCK_WAIT: Duration = Duration::from_secs(crate::patch::CHECK_TIMEOUT.as_secs() + 2);
 
-/// The install's exclusive updater lock.
+/// The install's exclusive updater lock (`crystal_core::sys::open_exclusive`).
 fn open_update_lock(path: &Path) -> std::io::Result<fs::File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).share_mode(0).open(path)
+    crystal_core::sys::open_exclusive(path)
 }
 
 /// `open_update_lock`, retrying a sharing violation (another holder) for up to `wait`.
@@ -664,7 +663,7 @@ async fn wait_for_update_lock(path: &Path, wait: Duration, operation: &Operation
     let deadline = Instant::now() + wait;
     loop {
         match open_update_lock(path) {
-            Err(error) if error.raw_os_error() == Some(32) && Instant::now() < deadline => {
+            Err(error) if crystal_core::sys::is_busy(&error) && Instant::now() < deadline => {
                 operation.check_cancelled()?;
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -673,11 +672,10 @@ async fn wait_for_update_lock(path: &Path, wait: Duration, operation: &Operation
     }
 }
 
-/// Another process has `file` open in a way that would stop its replacement.
+/// Another process has `file` open in a way that would stop its replacement
+/// (`crystal_core::sys::held`).
 fn held(file: &Path) -> bool {
-    use std::os::windows::fs::OpenOptionsExt;
-    // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION. A missing or read-only file is not held.
-    matches!(fs::OpenOptions::new().read(true).share_mode(0).open(file).map_err(|e| e.raw_os_error()), Err(Some(32 | 33)))
+    crystal_core::sys::held(file)
 }
 
 /// The idle "update?" prompt connection: stock holds it open, sending nothing, for as long as
@@ -1834,10 +1832,9 @@ pub(crate) fn ensure_plain(path: &Path) -> Result<(), String> {
 }
 /// `at`, if it exists, is neither a symlink nor another reparse point.
 fn plain_component(at: &Path) -> Result<(), String> {
-    use std::os::windows::fs::MetadataExt;
     match fs::symlink_metadata(at) {
         Ok(m) if m.file_type().is_symlink() => Err(tf("Symlink path {path}", &[("path", &at.display())])),
-        Ok(m) if m.file_attributes() & 0x400 != 0 => Err(tf("Reparse path {path}", &[("path", &at.display())])),
+        Ok(m) if crystal_core::sys::is_reparse_point(&m) => Err(tf("Reparse path {path}", &[("path", &at.display())])),
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("{}: {e}", at.display())),

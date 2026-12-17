@@ -8,6 +8,7 @@
 //! - `installer_baseline`: the files the official 2019 installer puts on a PC.
 //! - `i18n`: the UI language and its Japanese table (`t`, `tf`), for the app and this crate.
 //! - `operation`: progress, cancellation and the whole-update estimate.
+//! - `sys`: what the updater needs from Windows or Linux (locks, replacing files, offsets).
 
 pub mod i18n;
 pub mod installer_baseline;
@@ -15,3 +16,4 @@ pub mod lz;
 pub mod manifest;
 pub mod operation;
 pub mod polp;
+pub mod sys;

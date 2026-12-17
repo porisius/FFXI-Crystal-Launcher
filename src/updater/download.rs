@@ -8,7 +8,6 @@
 use super::*;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::os::windows::fs::FileExt;
 use std::sync::atomic::AtomicU64;
 
 /// Requests in flight per connection at most (1 MiB of 64 KB chunks). `1` turns pipelining off:
@@ -327,24 +326,12 @@ struct Slot { body: Body, len: u64, done: Vec<bool>, left: u32 }
 #[derive(Debug)]
 enum Done { Ram(Vec<u8>), Part(PathBuf) }
 
-fn write_at(file: &fs::File, mut data: &[u8], mut at: u64) -> std::io::Result<()> {
-    while !data.is_empty() {
-        match file.seek_write(data, at)? {
-            0 => return Err(std::io::ErrorKind::WriteZero.into()),
-            n => { data = &data[n..]; at += n as u64; }
-        }
-    }
-    Ok(())
+fn write_at(file: &fs::File, data: &[u8], at: u64) -> std::io::Result<()> {
+    crystal_core::sys::write_all_at(file, data, at)
 }
 
-fn read_at(file: &fs::File, mut buffer: &mut [u8], mut at: u64) -> std::io::Result<()> {
-    while !buffer.is_empty() {
-        match file.seek_read(buffer, at)? {
-            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-            n => { buffer = &mut buffer[n..]; at += n as u64; }
-        }
-    }
-    Ok(())
+fn read_at(file: &fs::File, buffer: &mut [u8], at: u64) -> std::io::Result<()> {
+    crystal_core::sys::read_exact_at(file, buffer, at)
 }
 
 /// A part file left by an earlier run: accepted when its size, magic and frontier (at most
