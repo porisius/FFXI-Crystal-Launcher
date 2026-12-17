@@ -91,6 +91,10 @@ export struct DlInstall {
     can-check: bool,
     can-repair: bool,
     close-clients: bool,
+    /// The FINAL FANTASY XI row's button ("" for none): offered unless the game is known to be
+    /// current. It runs an Update, which asks the patch server itself.
+    update-label: string,
+    can-update: bool,
 }
 
 /// The Activity card: the running operation, then the last result.
@@ -238,6 +242,7 @@ export global Downloads {
     callback toggle-troubleshooting();
     callback check-files();
     callback repair-files();
+    callback update-game();
     callback cancel();
     callback installer-edited(string);
     callback installer-accepted();

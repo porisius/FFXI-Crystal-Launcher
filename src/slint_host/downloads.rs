@@ -89,6 +89,7 @@ where
     dl.on_toggle_troubleshooting(|| send(Message::ToggleTroubleshooting));
     dl.on_check_files(|| act(|s| s.can_check.then_some(Message::StartMaintenance(MaintenanceKind::Check))));
     dl.on_repair_files(|| act(|s| s.can_repair.then_some(Message::StartMaintenance(MaintenanceKind::Repair))));
+    dl.on_update_game(|| act(|s| s.can_repair.then_some(Message::StartMaintenance(MaintenanceKind::Update))));
     dl.on_cancel(|| act(|s| s.can_cancel.then_some(Message::CancelMaintenance)));
     dl.on_installer_edited(|value| act(|s| s.installer_editable.then(|| Message::InstallerPathChanged(value.into()))));
     dl.on_installer_accepted(|| send(Message::SelectInstallerPath));
@@ -241,14 +242,16 @@ fn installation(dl: &Downloads, app: &App, state: &mut State, private: &Private)
         .as_ref()
         .filter(|p| p.state == PatchState::Unknown)
         .and_then(|p| crate::official_versions::compare(&p.local_version, app.learned_game()));
-    let (state_glyph, state_ink, state_text) = match app.patch.as_ref().map(|p| p.state) {
-        Some(PatchState::Current) => (Glyph::CheckCircle, Ink::Ok, t("Up to date")),
-        Some(PatchState::Required) => (Glyph::Download, Ink::Accent, t("Update available")),
-        Some(PatchState::Interrupted) => (Glyph::AlertCircle, Ink::Accent, t("Interrupted update")),
-        _ if remembered == Some(std::cmp::Ordering::Equal) => (Glyph::CheckCircle, Ink::Ok, t("Matched at last check")),
-        _ if remembered == Some(std::cmp::Ordering::Less) => (Glyph::Download, Ink::Accent, t("Update available")),
-        _ if app.patch_loading => (Glyph::Refresh, Ink::Sub, t("Checking version…")),
-        _ => (Glyph::AlertCircle, Ink::Sub, t("Not checked")),
+    // The row offers Update unless the game is known to be current (or its check is running).
+    // An Update asks the patch server itself, so it also serves "Not checked".
+    let (state_glyph, state_ink, state_text, offer_update) = match app.patch.as_ref().map(|p| p.state) {
+        Some(PatchState::Current) => (Glyph::CheckCircle, Ink::Ok, t("Up to date"), false),
+        Some(PatchState::Required) => (Glyph::Download, Ink::Accent, t("Update available"), true),
+        Some(PatchState::Interrupted) => (Glyph::AlertCircle, Ink::Accent, t("Interrupted update"), true),
+        _ if remembered == Some(std::cmp::Ordering::Equal) => (Glyph::CheckCircle, Ink::Ok, t("Matched at last check"), false),
+        _ if remembered == Some(std::cmp::Ordering::Less) => (Glyph::Download, Ink::Accent, t("Update available"), true),
+        _ if app.patch_loading => (Glyph::Refresh, Ink::Sub, t("Checking version…"), false),
+        _ => (Glyph::AlertCircle, Ink::Sub, t("Not checked"), true),
     };
     // As for FFXI: with no check this session, judge against the last real check.
     let viewer_matched = app.viewer.as_ref().filter(|v| v.version.state == PatchState::Unknown)
@@ -288,6 +291,8 @@ fn installation(dl: &Downloads, app: &App, state: &mut State, private: &Private)
         state_glyph,
         state_ink,
         state_text: state_text.into(),
+        update_label: if offer_update && idle { t("Update") } else { "" }.into(),
+        can_update: can_repair,
         patch_detail: private.text(app.patch.as_ref().map_or("", |report| report.detail.as_str())).into(),
         viewer_folder: viewer_folder.into(),
         viewer_installed_mono: mono(viewer_installed),

@@ -95,6 +95,10 @@ component InfoLine inherits Line {
     in property <string> latest;
     in property <bool> latest-mono;
     in property <string> state;
+    /// A button after the state word ("" for none), e.g. Update.
+    in property <string> action;
+    in property <bool> action-enabled: true;
+    callback act();
     Icon { cross-axis-self-alignment: center; glyph: root.glyph; size: 16px; tint: root.tone; }
     Text { width: Col.title; text: root.title; font-size: Theme.type-state; font-weight: 500; color: Theme.ink; vertical-alignment: center; overflow: elide; }
     VerticalLayout {
@@ -124,6 +128,15 @@ component InfoLine inherits Line {
         }
     }
     Text { text: root.state; font-size: Theme.type-note; font-weight: 500; color: root.tone; vertical-alignment: center; }
+    if root.action != "": SmallButton {
+        cross-axis-self-alignment: center;
+        text: root.action;
+        glyph: Glyph.download;
+        soft: true;
+        slim: true;
+        enabled: root.action-enabled;
+        clicked => { root.act(); }
+    }
 }
 
 /// A row that is one action (Check files, Repair files): the whole row presses, with the arrow
@@ -270,6 +283,9 @@ component InstalledSection inherits VerticalLayout {
             latest: Downloads.install.latest;
             latest-mono: Downloads.install.latest-mono;
             state: Downloads.install.state-text;
+            action: Downloads.install.update-label;
+            action-enabled: Downloads.install.can-update;
+            act => { Downloads.update-game(); }
         }
         if Downloads.install.patch-detail != "": Under { text: Downloads.install.patch-detail; }
         InfoLine {
@@ -533,7 +549,7 @@ component ActivitySection inherits VerticalLayout {
 
 /// The Downloads page: title, the components banner, then the sections in one column and the
 /// crystal gauge beside them (a strip above them below 1360 px). A running operation's panel
-/// leads the column.
+/// leads the column, with Activity under it.
 export component DownloadsPage inherits Rectangle {
     private property <float> s: Theme.scale;
     HorizontalLayout {
@@ -567,10 +583,11 @@ export component DownloadsPage inherits Rectangle {
                     // Full size here, off Home.
                     if View.banner: PrereqBanner { scale: 1; }
                     if Downloads.activity.running: JobPanel { }
+                    // Right under the running operation's panel, where a check's outcome is looked for.
+                    if !Downloads.activity.running || Downloads.activity.result != "" || Downloads.activity.status != "": ActivitySection { }
                     InstalledSection { }
                     TroubleshootingSection { }
                     InstallerSection { }
-                    if !Downloads.activity.running || Downloads.activity.result != "" || Downloads.activity.status != "": ActivitySection { }
                 }
             }
             ScrollThumb {
