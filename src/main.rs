@@ -6635,7 +6635,7 @@ async fn pick_path(target: PickTarget, start: Option<PathBuf>) -> Option<PathBuf
     let handle = match target {
         PickTarget::LoaderFile => {
             dialog
-                .set_title(t("Choose the Crystal loader (pol.exe)"))
+                .set_title(t("Choose the Crystal loader (pol.exe in Crystal's crystal folder, not PlayOnline's)"))
                 .add_filter(t("Executable"), &["exe"])
                 .pick_file()
                 .await

@@ -83,9 +83,18 @@ fn resolve_loader(
 ) -> Option<PathBuf> {
     if !configured.is_empty() {
         let path = PathBuf::from(configured);
-        return path.is_file().then_some(path);
+        // PlayOnline's own pol.exe is never the game host: set there, the setting is ignored
+        // (Crystal's own host runs), instead of starting SE's Viewer that no session can drive.
+        if !is_playonline_viewer(&path) { return path.is_file().then_some(path); }
     }
     launcher_dir.and_then(|dir| loader_in(dir, expected_hash)).or_else(|| extract().filter(|p| p.is_file()))
+}
+
+/// Whether `path` is PlayOnline's own executable: a file in the folder that holds PlayOnline's
+/// core (`viewer\com\polcore.dll`), wherever that is installed. Crystal's game host is also
+/// called pol.exe, so the name alone says nothing.
+pub(crate) fn is_playonline_viewer(path: &Path) -> bool {
+    path.parent().is_some_and(|dir| dir.join("viewer").join("com").join("polcore.dll").is_file())
 }
 
 /// An installed host must match the embedded host, so replacing only the GUI during a portable
@@ -652,13 +661,20 @@ mod tests {
         assert_eq!(loader_in(&dir, None), None);
         let pol = dir.join("crystal").join("pol.exe");
         std::fs::write(&pol, b"").unwrap();
-        assert_eq!(loader_in(&dir, None), Some(pol));
+        assert_eq!(loader_in(&dir, None), Some(pol.clone()));
         assert!(LOADER_EXE.ends_with("pol.exe"));
         // An explicit override is used as given, whatever its file name.
         let custom = dir.join("anything.bin");
         std::fs::write(&custom, b"").unwrap();
         assert_eq!(loader_path(custom.to_str().unwrap()), Some(custom));
         assert_eq!(loader_path(dir.join("missing.exe").to_str().unwrap()), None);
+        // PlayOnline's own pol.exe set as the loader is ignored: Crystal's own host runs.
+        let viewer = dir.join("PlayOnlineViewer");
+        std::fs::create_dir_all(viewer.join("viewer").join("com")).unwrap();
+        std::fs::write(viewer.join("viewer").join("com").join("polcore.dll"), b"").unwrap();
+        std::fs::write(viewer.join("pol.exe"), b"").unwrap();
+        assert!(is_playonline_viewer(&viewer.join("pol.exe")) && !is_playonline_viewer(&pol));
+        assert_eq!(resolve_loader(viewer.join("pol.exe").to_str().unwrap(), Some(&dir), None, || None), Some(pol));
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]

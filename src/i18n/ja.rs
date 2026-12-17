@@ -212,7 +212,7 @@ pub(super) static JA: &[(&str, &str)] = &[
     ("Choose preset…", "プリセットを選択…"),
     ("Choose separate PlayOnline and FINAL FANTASY XI installation folders.", "プレイオンラインとFINAL FANTASY XIのインストールフォルダーは別々にしてください。"),
     ("Choose the Ashita folder", "Ashitaのフォルダーを選択"),
-    ("Choose the Crystal loader (pol.exe)", "Crystal loader（pol.exe）を選択"),
+    ("Choose the Crystal loader (pol.exe in Crystal's crystal folder, not PlayOnline's)", "Crystal loader（Crystalのcrystalフォルダー内のpol.exe。プレイオンラインのものではありません）を選択"),
     ("Choose the FINAL FANTASY XI folder", "FINAL FANTASY XIのフォルダーを選択"),
     ("Choose the Windower folder", "Windowerのフォルダーを選択"),
     ("Choose the account to sign in", "ログインするアカウントを選択"),

@@ -255,6 +255,12 @@ impl Settings {
                 *field = plain;
             }
         }
+        // PlayOnline's own pol.exe saved as the loader (it starts SE's Viewer, which no session
+        // can drive, and asks for administrator rights): cleared, so Crystal's own host runs.
+        if !self.loader_path.trim().is_empty()
+            && crate::pol_less::tools::is_playonline_viewer(std::path::Path::new(self.loader_path.trim())) {
+            self.loader_path.clear();
+        }
     }
 }
 

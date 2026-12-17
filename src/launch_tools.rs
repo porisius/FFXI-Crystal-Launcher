@@ -178,6 +178,10 @@ pub(crate) fn apply(settings: &mut Settings, msg: Msg) -> bool {
         Msg::WindowerPath(v) => (&mut settings.windower_path, v),
         Msg::BootIni(v) => (&mut settings.ashita_boot_ini, v),
         Msg::Profile(v) => (&mut settings.windower_profile, v),
+        // PlayOnline's own pol.exe is never the loader (`tools::is_playonline_viewer`): choosing
+        // it leaves the field empty, so Crystal's own host runs.
+        Msg::LoaderPath(v) if crate::pol_less::tools::is_playonline_viewer(std::path::Path::new(v.trim())) =>
+            (&mut settings.loader_path, String::new()),
         Msg::LoaderPath(v) => (&mut settings.loader_path, v),
         Msg::Detect => return false,
     };

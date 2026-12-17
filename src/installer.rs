@@ -691,7 +691,10 @@ pub fn extract(dir: &Path, region: RetailRegion) -> Result<(), String> {
 /// Accept either the download/extraction parent or the extracted folder itself.
 pub fn install(dir: &Path, region: RetailRegion) -> Result<(), String> {
     let official = official(region);
-    let executable = setup_executable(dir, official)?;
+    // The plain form (C:\..., not \\?\C:\...): the official setup builds its MSI's path from
+    // where it runs, and Windows Installer can't open an extended path ("This installation
+    // package could not be opened").
+    let executable = crate::backend::plain_windows_path(&setup_executable(dir, official)?);
     launch(&executable, executable.parent().expect("setup has a parent"), official)
 }
 
