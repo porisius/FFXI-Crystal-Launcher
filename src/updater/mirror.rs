@@ -20,6 +20,9 @@ static MIRROR: Mutex<Option<reqwest::Url>> = Mutex::new(None);
 
 /// Files fetched at once.
 const WORKERS: usize = 6;
+/// Header-only requests in flight while asking which files the mirror has (`probe`): few, so a
+/// server's request rate limit isn't what answers.
+const PROBES: usize = 8;
 /// Memory held by fetched files waiting to be checked, in MiB: a large file takes all of it.
 const BUDGET_MIB: u32 = 256;
 
@@ -62,7 +65,7 @@ pub(super) async fn prefill(product: Product, staged: &Path, m: &Manifest, group
     downloads: &Downloads, first: usize) -> Result<(), String> {
     if product != Product::Ffxi { return Ok(()); }
     let Some(base) = current() else { return Ok(()) };
-    let wanted: Vec<Wanted> = groups.iter().enumerate().filter_map(|(index, group)| {
+    let mut wanted: Vec<Wanted> = groups.iter().enumerate().filter_map(|(index, group)| {
         let history = &m.files[group.source.index];
         let cache = download::cache_path(product, staged, history);
         // A copy from an earlier run: `download::stage` checks and reuses it.
@@ -70,11 +73,7 @@ pub(super) async fn prefill(product: Product, staged: &Path, m: &Manifest, group
         Some(Wanted { progress: first + index, official: downloads.size_of(first + index), path: history.path.clone(), sig: history.current().sig, cache })
     }).collect();
     if wanted.is_empty() { return Ok(()); }
-    // The mirror sends whole files, not PlayOnline's compressed or delta payloads: the total
-    // takes their real lengths at once, and a file the mirror doesn't send gets its payload
-    // size back.
     let host = base.host_str().unwrap_or_default().to_owned();
-    downloads.resize_all(&wanted.iter().map(|file| (file.progress, file.sig.len)).collect::<Vec<_>>(), format!("From {host}"));
     let Ok(client) = reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -83,6 +82,15 @@ pub(super) async fn prefill(product: Product, staged: &Path, m: &Manifest, group
         .read_timeout(Duration::from_secs(20))
         .user_agent(concat!("CrystalLauncher/", env!("CARGO_PKG_VERSION")))
         .build() else { return Ok(()) };
+    // Which of them the mirror has, asked first (header-only, many at once): only those are
+    // fetched from it, and only those count at their whole length (the mirror sends whole files,
+    // not PlayOnline's compressed or delta payloads), so the total is set once instead of
+    // shrinking each time the queue reaches a file the mirror lacks.
+    let present = probe(&client, &base, &wanted, op).await?;
+    let mut present = present.into_iter();
+    wanted.retain(|_| present.next().unwrap_or(false));
+    if wanted.is_empty() { return Ok(()); }
+    downloads.resize_all(&wanted.iter().map(|file| (file.progress, file.sig.len)).collect::<Vec<_>>(), format!("From {host}"));
 
     let unreachable = Arc::new(AtomicBool::new(false));
     let workers = Arc::new(tokio::sync::Semaphore::new(WORKERS));
@@ -128,6 +136,50 @@ pub(super) async fn prefill(product: Product, staged: &Path, m: &Manifest, group
     cancelled.map_or(Ok(()), Err)
 }
 
+/// Whether the mirror may hold each of `wanted`, by a header-only request. Only a definite answer
+/// rules a file out: not found, or found at another length. A busy server (429, 503), any other
+/// status, a timeout or a lost connection leaves the file to the download, which falls back to
+/// PlayOnline itself. A mirror no request could connect to holds nothing. Errors only when
+/// cancelled.
+async fn probe(client: &reqwest::Client, base: &reqwest::Url, wanted: &[Wanted], op: &Operation) -> Result<Vec<bool>, String> {
+    let slots = Arc::new(tokio::sync::Semaphore::new(PROBES));
+    let mut probes = tokio::task::JoinSet::new();
+    for (index, file) in wanted.iter().enumerate() {
+        let Ok(url) = base.join(&object_path(file.sig)) else { continue };
+        let (client, slots, len) = (client.clone(), slots.clone(), file.sig.len);
+        probes.spawn(async move {
+            let Ok(_slot) = slots.acquire_owned().await else { return (index, Probe::Unknown) };
+            match client.head(url).send().await {
+                Ok(response) => (index, probed(response.status(), response.headers(), len)),
+                Err(error) if error.is_connect() => (index, Probe::NoConnection),
+                Err(_) => (index, Probe::Unknown),
+            }
+        });
+    }
+    let mut answers = vec![Probe::Unknown; wanted.len()];
+    while let Some(joined) = probes.join_next().await {
+        if let Err(error) = op.check_cancelled() { probes.abort_all(); return Err(error); }
+        if let Ok((index, answer)) = joined { answers[index] = answer; }
+    }
+    if answers.iter().all(|answer| *answer == Probe::NoConnection) { return Ok(vec![false; wanted.len()]); }
+    Ok(answers.into_iter().map(|answer| answer != Probe::Absent).collect())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Probe { Absent, Unknown, NoConnection, Present }
+
+/// One header-only reply about a file of `len` bytes.
+fn probed(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap, len: u64) -> Probe {
+    if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::GONE { return Probe::Absent; }
+    if !status.is_success() { return Probe::Unknown; }
+    // The header itself: a HEAD reply's body is empty, so reqwest's own length is 0.
+    match headers.get(reqwest::header::CONTENT_LENGTH).and_then(|value| value.to_str().ok()).and_then(|value| value.parse::<u64>().ok()) {
+        Some(found) if found == len => Probe::Present,
+        Some(_) => Probe::Absent,
+        None => Probe::Unknown,
+    }
+}
+
 enum Fetched {
     Bytes(Vec<u8>),
     /// Not on the mirror, or not as expected: PlayOnline sends it.
@@ -143,10 +195,23 @@ enum Fetched {
 /// over the wire.
 async fn fetch(client: &reqwest::Client, url: reqwest::Url, file: &Wanted, op: &Operation,
     advance: impl Fn(u64)) -> Fetched {
-    let mut response = match client.get(url).send().await {
-        Ok(response) => response,
-        Err(error) if error.is_connect() || error.is_timeout() => return Fetched::Unreachable,
-        Err(_) => return Fetched::Missing,
+    // A busy server (a rate limit's 429 or 503) is asked again after 1, 2 and 4 s before the
+    // file goes to PlayOnline.
+    let mut attempt = 0;
+    let mut response = loop {
+        let response = match client.get(url.clone()).send().await {
+            Ok(response) => response,
+            Err(error) if error.is_connect() || error.is_timeout() => return Fetched::Unreachable,
+            Err(_) => return Fetched::Missing,
+        };
+        let busy = matches!(response.status(), reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        if !busy || attempt == 3 { break response; }
+        drop(response);
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(1 << attempt)) => {}
+            error = op.cancelled_wait() => return Fetched::Cancelled(error),
+        }
+        attempt += 1;
     };
     if !response.status().is_success() || response.content_length().is_some_and(|len| len != file.sig.len) {
         return Fetched::Missing;
@@ -177,6 +242,10 @@ pub(crate) enum UploadScope {
     Newest,
     /// Every file the official installer doesn't already put on a PC: seeds the mirror.
     SinceInstall,
+    /// Every file of the installation: the mirror can then restore any of them, a full
+    /// reinstall included, and files whose copy on the patch server is damaged
+    /// (ROM5/5/113.DAT's).
+    Everything,
 }
 
 /// One installed file to upload.
@@ -199,11 +268,12 @@ pub(crate) fn upload_plan(game: &Path, scope: UploadScope) -> Result<(String, Ve
     let newest = Product::Ffxi.latest_stamp(&manifest).ok_or("patch.cfg lists no files.")?.to_owned();
     let baseline = match scope {
         UploadScope::SinceInstall => Some(super::installer_baseline::load()?),
-        UploadScope::Newest => None,
+        UploadScope::Newest | UploadScope::Everything => None,
     };
     let files = manifest.files.iter().filter(|history| {
         let current = history.current();
         match baseline {
+            None if scope == UploadScope::Everything => true,
             None => current.stamp == newest,
             Some(baseline) => !baseline.matches_sig(&history.path, current.sig.len, current.sig.md5_word),
         }
@@ -228,6 +298,20 @@ pub(crate) fn read_upload(game: &Path, file: &Upload) -> Result<Vec<u8>, String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_not_found_or_another_length_rules_a_file_out() {
+        use reqwest::header::{HeaderMap, HeaderValue, CONTENT_LENGTH};
+        use reqwest::StatusCode;
+        let with = |len: &str| { let mut h = HeaderMap::new(); h.insert(CONTENT_LENGTH, HeaderValue::from_str(len).unwrap()); h };
+        assert_eq!(probed(StatusCode::OK, &with("10"), 10), Probe::Present);
+        assert_eq!(probed(StatusCode::OK, &with("11"), 10), Probe::Absent);
+        assert_eq!(probed(StatusCode::NOT_FOUND, &HeaderMap::new(), 10), Probe::Absent);
+        // A rate limit or an overloaded server says nothing about the file.
+        assert_eq!(probed(StatusCode::SERVICE_UNAVAILABLE, &HeaderMap::new(), 10), Probe::Unknown);
+        assert_eq!(probed(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new(), 10), Probe::Unknown);
+        assert_eq!(probed(StatusCode::OK, &HeaderMap::new(), 10), Probe::Unknown);
+    }
 
     #[test]
     fn object_names_are_the_official_signature_as_the_server_checks_it() {
@@ -259,6 +343,8 @@ mod tests {
         assert_eq!(version, "30261102_0");
         assert_eq!(files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["ROM/1/b.DAT"]);
         assert_eq!(files[0].name, object_name(FileSig::of(new)));
+        let (_, every) = upload_plan(&game, UploadScope::Everything).unwrap();
+        assert_eq!(every.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["ROM/1/a.DAT", "ROM/1/b.DAT"]);
         std::fs::write(game.join("ROM/1/b.DAT"), b"my own mod").unwrap();
         assert!(read_upload(&game, &files[0]).unwrap_err().contains("not the official version"));
         std::fs::write(game.join("ROM/1/b.DAT"), new).unwrap();

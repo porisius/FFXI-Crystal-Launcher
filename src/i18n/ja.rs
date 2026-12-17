@@ -1816,6 +1816,7 @@ pub(super) static JA: &[(&str, &str)] = &[
     ("{error} The original settings file was kept; defaults are being used.", "{error} 元の設定ファイルはそのまま残し、既定の設定を使用しています。"),
     ("{error} The previous list is still shown.", "{error} 以前のリストを表示しています。"),
     ("{error}. Recovery required: {recovery}. Backups and transaction retained.", "{error}。復旧が必要です：{recovery}。バックアップと処理記録は残してあります。"),
+    ("{error}. Square Enix's copy of this file may be damaged: put it back from FFXI's official setup, or from a private server's client mirror (Settings → Server → Every file).", "{error}。スクウェア・エニックス側のこのファイルが破損している可能性があります。FFXIの公式セットアップ、またはプライベートサーバーのクライアントミラー（設定 → サーバー → すべてのファイル）から戻してください。"),
     ("{error}. Transaction recovered; verified downloads retained.", "{error}。処理を復旧しました。検証済みのダウンロードは残してあります。"),
     ("{error}: {path}", "{error}：{path}"),
     ("{exe} ended before crystal-loader connected.", "crystal-loaderが接続する前に{exe}が終了しました。"),

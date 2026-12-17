@@ -1889,6 +1889,8 @@ struct Journal {
 }
 /// See `Journal::format`.
 const RECORDS_FORMAT: u32 = 1;
+/// Files applied per journal write (`apply_keeping`).
+const APPLY_BATCH: usize = 256;
 #[derive(Serialize, Deserialize)]
 struct Entry {
     path: String,
@@ -1983,22 +1985,49 @@ where
     // replaced (a Repair whose scan said current), so the next update checks every file.
     let mut verify_failed = false;
     let result = (|| {
-        for (i, (path, cache, sig, original)) in ready.iter().enumerate() {
-            let file_started = Instant::now();
-            op.progress(Stage::Apply, i as u64, ready.len() as u64, path.clone());
-            op.check_cancelled()?;
+        // In batches (`APPLY_BATCH`): each file's backup is taken and its entry recorded, the
+        // journal written once for the whole batch, then the batch's files replaced. Recovery
+        // undoes an entry whose file was never replaced as well as one that was (a file that
+        // didn't exist stays absent; an existing one is restored from its backup, which is what
+        // it still holds), so the journal still precedes every change it covers, without being
+        // rewritten whole for every one of a reinstall's tens of thousands of files.
+        // A download that goes to one place only may become that file (`install_replacement`).
+        let mut uses: std::collections::HashMap<&Path, usize> = std::collections::HashMap::new();
+        for (_, cache, ..) in ready { *uses.entry(cache.as_path()).or_default() += 1; }
+        for (batch, files) in ready.chunks(APPLY_BATCH).enumerate() {
+            let first = batch * APPLY_BATCH;
+            // Nothing may run from the folder before this batch is recorded: a refusal here
+            // leaves nothing to undo.
             guard(root)?;
-            let dest = confined(root, path)?;
-            let now = if dest.is_file() {
-                Some(signature(&dest, op)?)
-            } else {
-                None
-            };
-            if now != *original {
-                return Err(tf("{path} changed since the check; retry", &[("path", path)]));
+            for (i, (path, cache, sig, original)) in files.iter().enumerate() {
+                op.progress(Stage::Apply, (first + i) as u64, ready.len() as u64, path.clone());
+                op.check_cancelled()?;
+                // A download that isn't what was verified is refused before it is recorded.
+                ensure_plain(cache)?;
+                if signature(cache, op)? != *sig {
+                    return Err(tf("{path}: staged content changed", &[("path", path)]));
+                }
+                let dest = confined(root, path)?;
+                let now = if dest.is_file() {
+                    Some(signature(&dest, op)?)
+                } else {
+                    None
+                };
+                if now != *original {
+                    return Err(tf("{path} changed since the check; retry", &[("path", path)]));
+                }
+                let entry = prepare_replace(root, &j, path, *sig, now, op)?;
+                j.entries.push(entry);
             }
-            replace(root, &mut j, path, cache, *sig, now, op)?;
-            op.complete_update_work(UpdateWork::Apply, applying_work(*sig, *original), Some(file_started.elapsed()));
+            write_journal(root, &j)?;
+            for (i, (path, cache, sig, original)) in files.iter().enumerate() {
+                let file_started = Instant::now();
+                op.progress(Stage::Apply, (first + i) as u64, ready.len() as u64, path.clone());
+                op.check_cancelled()?;
+                guard(root)?;
+                install_replacement(root, &j.id, path, cache, *sig, uses[cache.as_path()] == 1, op)?;
+                op.complete_update_work(UpdateWork::Apply, applying_work(*sig, *original), Some(file_started.elapsed()));
+            }
         }
         op.progress(Stage::Apply, ready.len() as u64, ready.len() as u64, t("Applying files"));
         let metadata = verify().inspect_err(|_| verify_failed = true)?;
@@ -2059,6 +2088,7 @@ where
 }
 /// `known`: the signature the caller just read from the file being replaced (`None` reads it
 /// here). The backup is still checked against it, and the file read again after copying.
+/// One file, its journal entry written before it changes (patch.cfg and patch.ver).
 #[allow(clippy::too_many_arguments)]
 fn replace(
     root: &Path,
@@ -2069,11 +2099,20 @@ fn replace(
     known: Option<FileSig>,
     op: &Operation,
 ) -> Result<(), String> {
-    let dest = confined(root, path)?;
     ensure_plain(cache)?;
     if signature(cache, op)? != sig {
         return Err(tf("{path}: staged content changed", &[("path", &path)]));
     }
+    let entry = prepare_replace(root, j, path, sig, known, op)?;
+    j.entries.push(entry);
+    write_journal(root, j)?;
+    install_replacement(root, &j.id, path, cache, sig, false, op)
+}
+
+/// `path`'s journal entry, with a verified backup of the file there now, if any (named by its
+/// place among `j`'s entries: the caller pushes the entry next). `known` as for `replace`.
+fn prepare_replace(root: &Path, j: &Journal, path: &str, sig: FileSig, known: Option<FileSig>, op: &Operation) -> Result<Entry, String> {
+    let dest = confined(root, path)?;
     let (backup, original) = if dest.exists() {
         let rel = format!("{STATE_DIR}/backups/{}/{}.bin", j.id, j.entries.len());
         let p = confined(root, &rel)?;
@@ -2092,30 +2131,38 @@ fn replace(
     } else {
         (None, None)
     };
-    j.entries.push(Entry {
-        path: path.to_string(),
-        backup,
-        original,
-        expected: sig.into(),
-        kept: false,
-    });
-    write_journal(root, j)?;
+    Ok(Entry { path: path.to_string(), backup, original, expected: sig.into(), kept: false })
+}
+
+/// Puts the verified download `cache` at `path`, its journal entry already written. With
+/// `link` (the download goes nowhere else) the game file becomes a second name for the cache's
+/// bytes: a hard link, so nothing is copied, and the cache keeps them for a retry after a
+/// rollback; the commit's clean-up removes the cache's name. Otherwise, or where a link can't
+/// be made (another volume, FAT), they are copied and flushed. Never two game files linked to
+/// each other: a tool patching one in place would change both. The file is read back and
+/// checked either way.
+#[allow(clippy::too_many_arguments)]
+fn install_replacement(root: &Path, id: &str, path: &str, cache: &Path, sig: FileSig, link: bool, op: &Operation) -> Result<(), String> {
+    let dest = confined(root, path)?;
     if let Some(parent) = dest.parent() {
         ensure_plain(parent)?;
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = dest.with_extension(format!("xi-{}", j.id));
+    ensure_plain(cache)?;
+    let tmp = dest.with_extension(format!("xi-{id}"));
     ensure_plain(&tmp)?;
     if tmp.exists() {
         return Err(t("Replacement temporary path already exists").into());
     }
-    fs::copy(cache, &tmp).map_err(|e| e.to_string())?;
-    let f = fs::OpenOptions::new()
-        .write(true)
-        .open(&tmp)
-        .map_err(|e| e.to_string())?;
-    f.sync_all().map_err(|e| e.to_string())?;
-    drop(f);
+    if !link || fs::hard_link(cache, &tmp).is_err() {
+        fs::copy(cache, &tmp).map_err(|e| e.to_string())?;
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
+    }
     op.check_cancelled()?;
     publish(&tmp, &dest)?;
     if signature(&dest, op)? != sig {
@@ -3249,6 +3296,36 @@ mod tests {
         assert_eq!(kept("a/mod.DAT.14-1").as_deref(), Some(&b"version 2"[..]));
         assert_eq!(kept("a/mod.DAT.14-1-2").as_deref(), Some(&b"version 3"[..]));
         assert_eq!(fs::read_dir(root.join(".xi-updater/kept/a")).unwrap().count(), 4);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// More files than one journal batch, then a failure after the last replacement: every new
+    /// file is removed again, every replaced one restored, and the downloads stay for a retry.
+    #[test]
+    fn a_batched_apply_rolls_back_every_file_and_keeps_the_downloads() {
+        let root = fixture("batched-rollback");
+        fs::create_dir_all(root.join(".xi-updater/staged")).unwrap();
+        fs::create_dir_all(root.join("ROM/9")).unwrap();
+        let count = APPLY_BATCH * 2 + 7;
+        let mut ready = Vec::new();
+        for i in 0..count {
+            let path = format!("ROM/9/{i}.DAT");
+            let new = format!("new {i}").into_bytes();
+            let cache = root.join(format!(".xi-updater/staged/{i}.bin"));
+            fs::write(&cache, &new).unwrap();
+            // Every tenth file exists already and is replaced; the rest are new.
+            let original = (i % 10 == 0).then(|| { let old = format!("old {i}").into_bytes(); fs::write(root.join(&path), &old).unwrap(); FileSig::of(&old) });
+            ready.push((path, cache, FileSig::of(&new), original));
+        }
+        let error = apply_with_guard(&root, &ready, &Operation::new(), || Err("fixture verify failed".to_owned()), |_| Ok(())).unwrap_err();
+        assert!(error.contains("Transaction recovered"), "{error}");
+        for (i, (path, cache, ..)) in ready.iter().enumerate() {
+            match i % 10 { 0 => assert_eq!(fs::read(root.join(path)).unwrap(), format!("old {i}").into_bytes()), _ => assert!(!root.join(path).exists(), "{path}") }
+            assert_eq!(fs::read(cache).unwrap(), format!("new {i}").into_bytes(), "the download stays");
+        }
+        // And the same files apply when nothing fails.
+        assert!(!apply_with_guard(&root, &ready, &Operation::new(), || Ok(None), |_| Ok(())).unwrap());
+        for (i, (path, ..)) in ready.iter().enumerate() { assert_eq!(fs::read(root.join(path)).unwrap(), format!("new {i}").into_bytes()); }
         fs::remove_dir_all(root).unwrap();
     }
 

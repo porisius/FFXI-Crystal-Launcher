@@ -545,8 +545,14 @@ fn prepare(product: Product, staged: &Path, m: &Manifest, groups: &[StageGroup],
 /// decoded bytes are verified in memory before `save` writes and flushes them, and the commit
 /// verifies the staged file again before using it. Returns the decoded length.
 fn finish(root: &Path, history: &FileHistory, action: &Action, bodies: Vec<Done>, cache: &Path, op: &Operation) -> Result<u64, String> {
-    finish_inner(root, history, action, bodies, cache, op).map_err(|error|
-        if error.contains(&history.path) { error } else { tf("{path}: {error}", &[("path", &history.path), ("error", &error)]) })
+    finish_inner(root, history, action, bodies, cache, op).map_err(|error| {
+        let error = if error.contains(&history.path) { error } else { tf("{path}: {error}", &[("path", &history.path), ("error", &error)]) };
+        // A whole file the patch server sent that doesn't unpack to itself: its copy there may be
+        // damaged (ROM5/5/113.DAT's is), so say where a good one comes from.
+        if matches!(action, Action::Direct) && !op.cancelled() {
+            tf("{error}. Square Enix's copy of this file may be damaged: put it back from FFXI's official setup, or from a private server's client mirror (Settings → Server → Every file).", &[("error", &error)])
+        } else { error }
+    })
 }
 
 fn finish_inner(root: &Path, history: &FileHistory, action: &Action, bodies: Vec<Done>, cache: &Path, op: &Operation) -> Result<u64, String> {

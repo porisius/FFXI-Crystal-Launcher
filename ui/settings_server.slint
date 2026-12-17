@@ -253,6 +253,14 @@ export component ServerTab inherits VerticalLayout {
                 enabled: root.idle;
                 clicked => { SettingsView.server-mirror(true); }
             }
+            // Every file: a full reinstall from the mirror, and files the patch server can't
+            // send intact (ROM5/5/113.DAT).
+            Control {
+                scale: root.s;
+                text: "Every file";
+                enabled: root.idle;
+                clicked => { SettingsView.server-mirror-all(); }
+            }
         }
         if SettingsView.server.mirror-running: VerticalLayout {
             spacing: 8px * root.s;

@@ -223,6 +223,7 @@ pub(super) fn wire(ui: &MainWindow) {
     view.on_server_cancel_verify(move || server(Server::CancelVerify));
     view.on_server_mirror(move |everything| server(Server::UploadMirror(
         if everything { crate::updater::mirror::UploadScope::SinceInstall } else { crate::updater::mirror::UploadScope::Newest })));
+    view.on_server_mirror_all(move || server(Server::UploadMirror(crate::updater::mirror::UploadScope::Everything)));
     view.on_server_cancel_mirror(move || server(Server::CancelMirror));
 
     // ---- System ----
