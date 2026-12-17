@@ -48,11 +48,11 @@ pub(crate) fn object_path(sig: FileSig) -> String {
 struct Wanted {
     /// Index in `downloads`.
     progress: usize,
+    /// PlayOnline's payload size for it, put back when the mirror doesn't send it.
+    official: u64,
     path: String,
     sig: FileSig,
     cache: PathBuf,
-    /// What PlayOnline would have sent (`download_size`): the download fraction's share.
-    expected: u64,
 }
 
 /// Fill the verified cache from the mirror for `groups` (FFXI's only: the mirror holds no
@@ -67,10 +67,14 @@ pub(super) async fn prefill(product: Product, staged: &Path, m: &Manifest, group
         let cache = download::cache_path(product, staged, history);
         // A copy from an earlier run: `download::stage` checks and reuses it.
         if cache.is_file() { return None; }
-        Some(Wanted { progress: first + index, path: history.path.clone(), sig: history.current().sig, cache,
-            expected: super::download_size(history, &group.source.action) })
+        Some(Wanted { progress: first + index, official: downloads.size_of(first + index), path: history.path.clone(), sig: history.current().sig, cache })
     }).collect();
     if wanted.is_empty() { return Ok(()); }
+    // The mirror sends whole files, not PlayOnline's compressed or delta payloads: the total
+    // takes their real lengths at once, and a file the mirror doesn't send gets its payload
+    // size back.
+    let host = base.host_str().unwrap_or_default().to_owned();
+    downloads.resize_all(&wanted.iter().map(|file| (file.progress, file.sig.len)).collect::<Vec<_>>(), format!("From {host}"));
     let Ok(client) = reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -80,7 +84,6 @@ pub(super) async fn prefill(product: Product, staged: &Path, m: &Manifest, group
         .user_agent(concat!("CrystalLauncher/", env!("CARGO_PKG_VERSION")))
         .build() else { return Ok(()) };
 
-    let host = base.host_str().unwrap_or_default().to_owned();
     let unreachable = Arc::new(AtomicBool::new(false));
     let workers = Arc::new(tokio::sync::Semaphore::new(WORKERS));
     let budget = Arc::new(tokio::sync::Semaphore::new(BUDGET_MIB as usize));
@@ -91,23 +94,26 @@ pub(super) async fn prefill(product: Product, staged: &Path, m: &Manifest, group
             (client.clone(), op.clone(), unreachable.clone(), workers.clone(), budget.clone(), host.clone());
         let progress = downloads.file_scoped(file.progress, op.clone());
         fetches.spawn(async move {
-            let Ok(_worker) = workers.acquire_owned().await else { return Ok(()) };
-            let mib = u32::try_from(file.sig.len.div_ceil(1 << 20)).unwrap_or(u32::MAX).clamp(1, BUDGET_MIB);
-            let Ok(_memory) = budget.acquire_many_owned(mib).await else { return Ok(()) };
-            if unreachable.load(Ordering::Relaxed) { return Ok(()); }
-            op.check_cancelled()?;
             let detail = format!("From {host}: {}", file.path);
+            // PlayOnline sends it after all: its payload size again.
+            let back = || progress.fallback(file.official, detail.clone());
+            let Ok(_worker) = workers.acquire_owned().await else { back(); return Ok(()) };
+            let mib = u32::try_from(file.sig.len.div_ceil(1 << 20)).unwrap_or(u32::MAX).clamp(1, BUDGET_MIB);
+            let Ok(_memory) = budget.acquire_many_owned(mib).await else { back(); return Ok(()) };
+            if unreachable.load(Ordering::Relaxed) { back(); return Ok(()); }
+            op.check_cancelled()?;
             match fetch(&client, url, &file, &op, |bytes| progress.advance(bytes, detail.clone(), false)).await {
                 Fetched::Bytes(data) => {
                     let (sig, cache) = (file.sig, file.cache.clone());
                     // Checked here and again by `download::stage` before the copy is used.
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if FileSig::of(&data) == sig && ensure_plain(&cache).is_ok() { let _ = save(&cache, &data); }
-                    }).await;
+                    let saved = tokio::task::spawn_blocking(move || {
+                        FileSig::of(&data) == sig && ensure_plain(&cache).is_ok() && save(&cache, &data).is_ok()
+                    }).await.unwrap_or(false);
+                    if !saved { back(); }
                 }
-                Fetched::Unreachable => unreachable.store(true, Ordering::Relaxed),
+                Fetched::Unreachable => { unreachable.store(true, Ordering::Relaxed); back(); }
                 Fetched::Cancelled(error) => return Err(error),
-                Fetched::Missing => {}
+                Fetched::Missing => back(),
             }
             Ok(())
         });
@@ -131,9 +137,12 @@ enum Fetched {
     Cancelled(String),
 }
 
-/// One file's bytes, if the mirror answers with exactly its length. `advance` gets the share of
-/// the file's PlayOnline download size that each piece stands for.
-async fn fetch(client: &reqwest::Client, url: reqwest::Url, file: &Wanted, op: &Operation, advance: impl Fn(u64)) -> Fetched {
+/// One file's bytes, if the mirror answers with exactly its length. The mirror sends the whole
+/// file, not PlayOnline's compressed or delta payload (`prefill` counts it at that length), and
+/// `advance` gets each piece's bytes: the rate and the time left describe what actually comes
+/// over the wire.
+async fn fetch(client: &reqwest::Client, url: reqwest::Url, file: &Wanted, op: &Operation,
+    advance: impl Fn(u64)) -> Fetched {
     let mut response = match client.get(url).send().await {
         Ok(response) => response,
         Err(error) if error.is_connect() || error.is_timeout() => return Fetched::Unreachable,
@@ -144,17 +153,13 @@ async fn fetch(client: &reqwest::Client, url: reqwest::Url, file: &Wanted, op: &
     }
     let Ok(capacity) = usize::try_from(file.sig.len) else { return Fetched::Missing };
     let mut data = Vec::with_capacity(capacity);
-    let mut credited = 0u64;
     loop {
         if let Err(error) = op.check_cancelled() { return Fetched::Cancelled(error); }
         match response.chunk().await {
             Ok(Some(chunk)) => {
                 if data.len() + chunk.len() > capacity { return Fetched::Missing; }
                 data.extend_from_slice(&chunk);
-                let share = if file.sig.len == 0 { file.expected }
-                    else { (file.expected as u128 * data.len() as u128 / file.sig.len as u128) as u64 };
-                advance(share - credited);
-                credited = share;
+                advance(chunk.len() as u64);
             }
             Ok(None) => break,
             Err(_) => return Fetched::Missing,

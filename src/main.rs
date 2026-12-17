@@ -765,6 +765,8 @@ pub(crate) enum Message {
     /// Settings → System: "Sign accounts in when Crystal opens".
     AutoSignIn(bool),
     SignInAfterGame(bool),
+    /// Settings → System: the parked warm host on or off.
+    WarmStart(bool),
     /// Settings → System: the shut-down action ends the game host at once.
     CloseGamesInstantly(bool),
     /// Settings → System: Home's item and wiki search.
@@ -797,6 +799,12 @@ pub(crate) enum Message {
     Browse(PickTarget),
     Picked(PickTarget, Option<PathBuf>),
     StartMaintenance(MaintenanceKind),
+    /// Downloads' version list: an entry picked, its Install pressed, the list read.
+    PickVersion(usize),
+    InstallVersion,
+    /// Downloads' "Update anyway", past a private server's update hold.
+    UpdateAnyway,
+    VersionsKnown(PathBuf, Vec<String>),
     MaintenanceFinished(MaintenanceKind, Result<String, String>, Option<patch::PatchReport>),
     /// A private-server Play's server manifest was read again (`start_private`): it starts, or
     /// updates the game first.
@@ -999,6 +1007,21 @@ pub(crate) struct App {
     private_checks: BTreeSet<String>,
     /// Work a private-server Play started outside a returned Effect.
     private_tasks: Vec<Effect<Message>>,
+    /// The official FFXI versions the Settings folder's last file list holds, newest first
+    /// (`updater::known_versions`), and the one picked in Downloads.
+    known_versions: Vec<String>,
+    version_choice: usize,
+    /// The version the next Update installs, set only while "Install this version" or a
+    /// private-server Play starts it, with the server whose client mirror it uses first; and
+    /// the folder and version of the Update running for one.
+    pending_version: Option<String>,
+    pending_mirror: Option<String>,
+    version_in_flight: Option<(PathBuf, String)>,
+    /// The last Update stopped at a private server's update hold: Downloads offers "Update
+    /// anyway" (any player may move past their server's client; its next Play puts its
+    /// version back). `skip_hold`: set only while that Update starts.
+    hold_override: bool,
+    skip_hold: bool,
     /// The official PlayOnline version the last sign-in's W2U named, and when its refusal
     /// reached the window: the update that follows it sends no version request of its own.
     viewer_asked: Option<(String, Instant)>,
@@ -1165,6 +1188,13 @@ impl App {
             private_update_folder: None,
             private_checks: BTreeSet::new(),
             private_tasks: Vec::new(),
+            known_versions: Vec::new(),
+            version_choice: 0,
+            pending_version: None,
+            pending_mirror: None,
+            version_in_flight: None,
+            hold_override: false,
+            skip_hold: false,
             viewer_asked: None,
             viewer_tended: None,
             viewer_target: None,
@@ -1604,22 +1634,35 @@ impl App {
         // update, when one is due, still runs on its own.
         let mut viewer_only = viewer_only;
         let mut held = None;
-        if kind == MaintenanceKind::Update && !viewer_only {
+        // "Install this version": an older official version, past any hold or pin.
+        let version_target = if kind == MaintenanceKind::Update && !viewer_only { self.pending_version.take() } else { None };
+        let mirror_server = if version_target.is_some() { self.pending_mirror.take() } else { None };
+        let skip_hold = kind == MaintenanceKind::Update && std::mem::take(&mut self.skip_hold);
+        let mut past_hold = false;
+        if kind == MaintenanceKind::Update && !viewer_only && version_target.is_none() {
             let target = self.update_account_folder(kind).unwrap_or_else(|| PathBuf::from(&self.settings.install_path));
             if let Some(hold) = self.update_hold(&target) {
-                if !self.update_scope().0 {
+                if skip_hold {
+                    past_hold = true;
+                } else if !self.update_scope().0 {
                     self.status = hold;
+                    self.hold_override = true;
                     return Effect::none();
+                } else {
+                    viewer_only = true;
+                    held = Some(hold);
                 }
-                viewer_only = true;
-                held = Some(hold);
             }
         }
         // FFXI's files come from a private server's mirror first, when one whose accounts play
         // from this folder publishes one (`updater::mirror`).
         if matches!(kind, MaintenanceKind::Update | MaintenanceKind::Repair) && !viewer_only {
             let target = self.update_account_folder(kind).unwrap_or_else(|| PathBuf::from(&self.settings.install_path));
-            updater::mirror::set(self.client_mirror(&target));
+            let mirror = match &mirror_server {
+                Some(server) => server_manifest::client_mirror(&self.config, server),
+                None => self.client_mirror(&target),
+            };
+            updater::mirror::set(mirror);
         }
         let game_operation = matches!(
             kind,
@@ -1683,7 +1726,8 @@ impl App {
         }
         // Check and Repair cover both components; an Update what needs it.
         let (update_viewer, update_game) = if kind != MaintenanceKind::Update { (true, true) }
-            else if viewer_only { (true, false) } else { self.update_scope() };
+            else if viewer_only { (true, false) }
+            else if version_target.is_some() { (self.update_scope().0, true) } else { self.update_scope() };
         self.update_scope = (update_viewer, update_game);
         // The update a sign-in's W2U just asked for uses that W2U's answer, as stock's does;
         // each answer once. Any other Update asks the server itself.
@@ -1694,12 +1738,17 @@ impl App {
         self.viewer_target.clone_from(&asked);
         self.active_operation = Some(op.clone());
         self.maintenance = Some(kind);
+        self.version_in_flight = version_target.clone().map(|stamp| (install.clone(), stamp));
+        if kind == MaintenanceKind::Update { self.hold_override = held.is_some(); }
         self.maintenance_cancelled = false;
         self.maintenance_progress = op.snapshot();
         self.maintenance_result.clear();
         self.maintenance_tone = ResultTone::Done;
         self.status = self.maintenance_label().into();
         if let Some(hold) = held { self.status = format!("{} {hold}", self.status); }
+        if past_hold {
+            self.status = format!("{} {}", self.status, t("This passes a private server's client version: a Play there installs that version again."));
+        }
         if game_operation && update_viewer { self.viewer_generation += 1; self.viewer_loading = true; }
         let viewer_generation = self.viewer_generation;
         let previous_viewer_version = self.viewer.as_ref().map(|v| v.version.remote_version.clone())
@@ -1734,11 +1783,13 @@ impl App {
                         let _ = tokio::task::spawn_blocking(move || features::runtime::backup_before_maintenance_logged(&config, &install, kind)).await;
                     }
                     let pol_folder = if update_viewer { patch::install_folder(updater::Product::Viewer) } else { None };
+                    if let Some(stamp) = version_target { updater::set_target(&install, Some(stamp)); }
                     let result = match (pol_folder.clone(), update_viewer, asked) {
                         (None, true, _) => Err(updater::CombinedFailure::from(t("PlayOnline Viewer is not installed. Run official setup and select PlayOnline Viewer.").to_owned())),
                         (Some(pol), true, Some(official)) => updater::update_viewer_after_connect(pol, official, op).await,
                         (pol, ..) => updater::run_combined(pol, update_game.then_some(install), mode, op).await,
                     };
+                    updater::set_target(&folder, None);
                     // Refresh POL even after a partial failure: its verified
                     // transaction may have completed before the game stopped.
                     if let Some(pol) = pol_folder {
@@ -2315,6 +2366,39 @@ impl App {
         (!self.settings.install_selected || plain(&folder) != plain(&settings)).then_some(folder)
     }
 
+    /// Reads the Settings folder's known versions off the interface thread.
+    fn load_versions(&self) -> Effect<Message> {
+        if self.preview || !self.settings.install_selected { return Effect::none(); }
+        let folder = PathBuf::from(&self.settings.install_path);
+        Effect::perform(
+            async move {
+                let read = folder.clone();
+                let versions = tokio::task::spawn_blocking(move || updater::known_versions(&read)).await.unwrap_or_default();
+                (folder, versions)
+            },
+            |(folder, versions)| Message::VersionsKnown(folder, versions),
+        )
+    }
+
+    /// Downloads' "Install": the newest version is a plain Update; an older one is installed
+    /// (`updater::set_target`) until a Play or an Update moves the folder on.
+    fn install_version(&mut self) -> Effect<Message> {
+        let Some(stamp) = self.known_versions.get(self.version_choice).cloned() else { return Effect::none() };
+        if self.version_choice == 0 { return self.start_maintenance(MaintenanceKind::Update); }
+        self.start_version_update(stamp, None)
+    }
+
+    /// An Update of the game folder to `stamp`, past any update hold, with `server`'s client
+    /// mirror first when given.
+    fn start_version_update(&mut self, stamp: String, server: Option<String>) -> Effect<Message> {
+        self.pending_version = Some(stamp);
+        self.pending_mirror = server;
+        let effect = self.start_maintenance(MaintenanceKind::Update);
+        self.pending_version = None;
+        self.pending_mirror = None;
+        effect
+    }
+
     /// Why updating the FFXI folder `target` is on hold: a private-server account plays from it
     /// and its server's last manifest says the new client isn't approved yet.
     fn update_hold(&self, target: &Path) -> Option<String> {
@@ -2323,6 +2407,9 @@ impl App {
             .iter()
             .filter(|row| row.account.mode == AccountMode::Private)
             .filter(|row| play_update::same_folder(&self.settings.config_for(&self.config, &row.account).game_directory(), target))
+            // A server with a client mirror gets its own version back on its next Play
+            // (`private_play_checked`): updating past it here holds nothing up.
+            .filter(|row| server_manifest::client_mirror(&self.config, &row.account.server).is_none())
             .find_map(|row| server_manifest::update_hold(&self.config, &row.account.server))
     }
 
@@ -3501,39 +3588,50 @@ impl App {
             move |()| Message::PrivatePlayChecked(key, clicked)));
     }
 
-    /// A private-server Play, its server's manifest current: when the server requires a newer
-    /// client than the account's game folder has, and has approved updating to it, that folder
-    /// is updated first (FFXI's files from the server's mirror when it has one, the rest from
-    /// PlayOnline) and the game starts after it. Otherwise it starts now. `may_update`: false
-    /// after that update, so a folder that still isn't what the server needs says so instead
-    /// of updating again.
+    /// A private-server Play, its server's manifest current: when the account's game folder
+    /// isn't on the client version the server runs (older or newer), that version is installed
+    /// first (FFXI's files from the server's mirror when it has one, the rest from PlayOnline)
+    /// and the game starts after it. Otherwise it starts now. `may_update`: false after that
+    /// update, so a folder that still isn't what the server needs says so instead of updating
+    /// again.
     fn private_play_checked(&mut self, key: &str, clicked: Instant, may_update: bool) {
         let Some(row) = self.accounts.iter().find(|row| row.key == key && row.can_play() && !row.busy && row.pid.is_none()) else { return };
         let server = row.account.server.clone();
         let required = self.play_folder(row).and_then(|folder| {
             let installed = patch::installed_for_request(&folder);
-            server_manifest::update_before_play(&self.config, &server, &installed).map(|required| (folder, installed, required))
+            server_manifest::version_for_play(&self.config, &server, &installed).map(|required| (folder, installed, required))
         });
-        let Some((folder, installed, required)) = required else { return self.launch_private(key, clicked) };
         let refuse = |app: &mut Self, status: String| {
             if let Some(row) = app.accounts.iter_mut().find(|row| row.key == key) {
                 row.status = status;
                 row.problem = true;
             }
         };
+        let Some((folder, installed, required)) = required else {
+            // Its folder is being moved to another server's version right now: what is there
+            // this moment isn't what it will be.
+            let switching = self.maintenance == Some(MaintenanceKind::Update)
+                && self.version_in_flight.as_ref().is_some_and(|(moving, _)| self.play_folder(row).is_some_and(|folder| play_update::same_folder(moving, &folder)));
+            if switching {
+                return refuse(self, format!("FINAL FANTASY XI is being switched to another server's version. Press Play again for {server} when it finishes."));
+            }
+            return self.launch_private(key, clicked);
+        };
         if !may_update {
-            return refuse(self, format!("FINAL FANTASY XI is still {installed} after updating; {server} needs {required}. The newest official client may not be out yet."));
+            return refuse(self, format!("FINAL FANTASY XI is still {installed} after updating; {server} needs {required}. The official file list may not hold that version (or not yet)."));
         }
-        let updating = format!("Updating FINAL FANTASY XI to what {server} needs ({required})…");
-        // Another private Play already started this folder's update: this one joins it.
+        let updating = format!("Installing the FINAL FANTASY XI version {server} needs ({required})…");
+        // Another private Play already started this folder's update to the same version: this
+        // one joins it.
         let joining = self.maintenance == Some(MaintenanceKind::Update)
-            && self.private_update_folder.as_ref().is_some_and(|other| play_update::same_folder(other, &folder));
+            && self.private_update_folder.as_ref().is_some_and(|other| play_update::same_folder(other, &folder))
+            && self.version_in_flight.as_ref().is_some_and(|(_, stamp)| *stamp == required);
         if !joining {
             if self.maintenance.is_some() || !self.play_updates.jobs.is_empty() {
                 return refuse(self, format!("{server} needs FINAL FANTASY XI {required} (this PC has {installed}). Press Play again when the current file operation finishes."));
             }
             self.private_update_folder = Some(folder);
-            let effect = self.start_maintenance(MaintenanceKind::Update);
+            let effect = self.start_version_update(required.clone(), Some(server.clone()));
             if self.maintenance != Some(MaintenanceKind::Update) {
                 // Refused (a game is open, a hold, …): the status says why.
                 self.private_update_folder = None;
@@ -3733,6 +3831,8 @@ impl App {
     /// refused during a maintenance, a sign-out, a startup sign-in that failed or was skipped):
     /// its next Play starts warm instead of cold. A pre-sign-in that comes later takes the park.
     fn park_keys(&self) -> Vec<(String, pol_less::park::ParkKey, pol_less::Plan)> {
+        // Settings → System: warm start off.
+        if !self.settings.warm_start { return Vec::new(); }
         // A parked host loads PlayOnline's core: none while PlayOnline is known to need its
         // update (its core may be too old to park, and the update closes every park anyway).
         if self.viewer_update_pending() || self.viewer.as_ref().is_some_and(|status| status.version.state == patch::PatchState::Required) {
@@ -5173,6 +5273,12 @@ impl App {
                 if !on { for row in &mut self.accounts { row.drop_resign(); } }
                 self.persist_settings();
             }
+            Message::WarmStart(on) => {
+                self.settings.warm_start = on;
+                // Off: the hosts already parked close at once.
+                if !on { self.close_parks_in_background(None); }
+                self.persist_settings();
+            }
             Message::ItemSearch(on) => {
                 self.settings.item_search = on;
                 if !on { self.ah_lookup.open = false; }
@@ -5581,6 +5687,7 @@ impl App {
                 self.show_settings = false;
                 self.show_details = false;
                 if page == Page::Friends { self.load_friends(); }
+                if page == Page::Maintenance { let load = self.load_versions(); self.private_tasks.push(load); }
                 if page == Page::Settings && self.settings_tab == settings_page::Tab::Graphics {
                     return reshade::update(self, reshade::Msg::Refresh);
                 }
@@ -5993,6 +6100,23 @@ impl App {
                 }
             }
             Message::StartMaintenance(kind) => return self.start_maintenance(kind),
+            Message::PickVersion(index) => {
+                if index < self.known_versions.len() { self.version_choice = index; }
+            }
+            Message::InstallVersion => return self.install_version(),
+            Message::UpdateAnyway => {
+                self.skip_hold = true;
+                let effect = self.start_maintenance(MaintenanceKind::Update);
+                self.skip_hold = false;
+                return effect;
+            }
+            Message::VersionsKnown(folder, versions) => {
+                if play_update::same_folder(&folder, Path::new(&self.settings.install_path)) {
+                    let picked = self.known_versions.get(self.version_choice).cloned();
+                    self.version_choice = picked.and_then(|stamp| versions.iter().position(|v| *v == stamp)).unwrap_or(0);
+                    self.known_versions = versions;
+                }
+            }
             Message::ToggleTroubleshooting => self.troubleshooting_open = !self.troubleshooting_open,
             Message::CancelMaintenance => {
                 if self.maintenance.is_some_and(MaintenanceKind::cancellable) {
@@ -6030,6 +6154,11 @@ impl App {
                     let private = if kind == MaintenanceKind::Update { std::mem::take(&mut self.private_after_update) } else { Vec::new() };
                     let private_failure = failure.clone().unwrap_or_default();
                     if kind == MaintenanceKind::Update { self.private_update_folder = None; }
+                    if kind == MaintenanceKind::Update { self.version_in_flight = None; }
+                    if matches!(kind, MaintenanceKind::Check | MaintenanceKind::Update | MaintenanceKind::Repair) {
+                        let load = self.load_versions();
+                        self.private_tasks.push(load);
+                    }
                     self.maintenance_result =
                         result.unwrap_or_else(|error| tf("Operation stopped: {error}", &[("error", &error)]));
                     self.status = self.maintenance_result.clone();

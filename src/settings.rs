@@ -82,6 +82,10 @@ pub(crate) struct Settings {
     /// Older settings leave this off so closing a game also closes its host.
     #[serde(default)]
     pub sign_in_after_game: bool,
+    /// Settings → System: open PlayOnline for retail accounts ahead of time (the parked warm
+    /// host, `pol_less::park`), so Sign in and Play start almost at once. On by default.
+    #[serde(default = "default_true")]
+    pub warm_start: bool,
     /// Settings → System: Crystal's shut-down action ends its game host at once (like
     /// Windower's //terminate) instead of the in-game /shutdown countdown. Off by default.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -158,6 +162,7 @@ impl Default for Settings {
             account_no_hairpin: BTreeSet::new(),
             auto_sign_in: true,
             sign_in_after_game: false,
+            warm_start: true,
             close_games_instantly: false,
             item_search: true,
             language: None,

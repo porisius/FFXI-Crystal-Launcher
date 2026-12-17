@@ -379,6 +379,12 @@ export component SystemTab inherits VerticalLayout {
             toggled(on) => { SettingsView.set-keep(on); }
         }
         SwitchNotes {
+            text: SettingsView.strings.warm-label;
+            on: SettingsView.system.warm;
+            note-1: SettingsView.strings.warm-note;
+            toggled(on) => { SettingsView.set-warm(on); }
+        }
+        SwitchNotes {
             text: SettingsView.strings.instant-label;
             on: SettingsView.system.instant;
             note-1: SettingsView.strings.instant-note;

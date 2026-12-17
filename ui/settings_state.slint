@@ -31,6 +31,8 @@ export struct SettingsStrings {
     sign-in-note: string,
     keep-label: string,
     keep-note: string,
+    warm-label: string,
+    warm-note: string,
     instant-label: string,
     instant-note: string,
     item-search-label: string,
@@ -148,6 +150,7 @@ export struct SystemState {
     nav: bool,
     sign-in: bool,
     keep: bool,
+    warm: bool,
     instant: bool,
     item-search: bool,
     start: bool,
@@ -480,6 +483,7 @@ export global SettingsView {
     callback set-nav(bool);
     callback set-sign-in(bool);
     callback set-keep(bool);
+    callback set-warm(bool);
     callback set-instant(bool);
     callback set-item-search(bool);
     callback set-start(bool);

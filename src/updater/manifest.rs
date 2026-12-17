@@ -95,6 +95,10 @@ pub struct FileHistory {
     pub path: String,
     pub optional: bool,
     pub versions: Vec<Version>,
+    /// Signatures of official versions newer than the last one in `versions`, when the list
+    /// was cut back to an earlier version (`Manifest::as_of`): such bytes are official, newer
+    /// than the chosen version, never a user's modification. Empty for a whole list.
+    pub later: Vec<FileSig>,
 }
 
 impl FileHistory {
@@ -108,6 +112,60 @@ impl FileHistory {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Manifest {
     pub files: Vec<FileHistory>,
+}
+
+impl Manifest {
+    /// The list as it stood at an earlier version: each file's history up to its last version
+    /// whose stamp `keep` accepts (histories are in time order), the newer versions' signatures
+    /// moved to `later`. Files that didn't exist yet at that version are left out.
+    pub fn as_of(self, keep: impl Fn(&str) -> bool) -> Manifest {
+        let files = self.files.into_iter().filter_map(|mut history| {
+            let cut = history.versions.iter().position(|version| !keep(version.stamp.as_str())).unwrap_or(history.versions.len());
+            let newer: Vec<FileSig> = history.versions.drain(cut..).map(|version| version.sig).collect();
+            history.later.extend(newer);
+            (!history.versions.is_empty()).then_some(history)
+        }).collect();
+        Manifest { files }
+    }
+}
+
+/// An FFXI file list (patch.cfg) cut back the way `Manifest::as_of` cuts the parsed list:
+/// version lines whose stamp `keep` refuses are removed, and a file block left without any is
+/// removed whole. Everything else (line endings, the tail after `end`) stays as written, so
+/// the result is the installed list an update to that version leaves behind.
+pub fn cut_list(text: &str, keep: impl Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    // The open file block: its lines so far, and whether one of its versions was kept.
+    let mut block: Option<(String, bool)> = None;
+    for raw in text.split_inclusive('\n') {
+        let line = raw.trim_end_matches('\n').trim_end_matches('\r');
+        match &mut block {
+            None => {
+                if line.starts_with("file ") && line.ends_with(" {") {
+                    block = Some((raw.to_owned(), false));
+                } else {
+                    out.push_str(raw);
+                }
+            }
+            Some((lines, kept)) => {
+                if line == "}" {
+                    if *kept {
+                        out.push_str(lines);
+                        out.push_str(raw);
+                    }
+                    block = None;
+                } else if line.trim().is_empty() {
+                    lines.push_str(raw);
+                } else if line.split_whitespace().next().is_some_and(&keep) {
+                    lines.push_str(raw);
+                    *kept = true;
+                }
+            }
+        }
+    }
+    // A list that ends inside a block is not a list the parser accepts either: keep it as is.
+    if let Some((lines, _)) = block { out.push_str(&lines); }
+    out
 }
 
 struct Words<'a>(&'a str);
@@ -192,6 +250,7 @@ impl<'a> Scanner<'a> {
             path: path.to_owned(),
             optional,
             versions: Vec::new(),
+            later: Vec::new(),
         };
         while let Some((number, line)) = self.line() {
             if line == "}" {
@@ -262,6 +321,36 @@ pub fn parse_viewer(text: &str) -> Result<Manifest, String> {
 mod tests {
     use super::*;
 
+    /// Three files: one changed in each of two versions, one added in the second.
+    fn two_version_list() -> String {
+        let (a1, _) = entry("30261006_0", &sample(90), "a", false);
+        let (a2, _) = entry("30261102_0", &sample(91), "a", true);
+        let (b1, _) = entry("30261006_0", &sample(92), "b", false);
+        let (c2, _) = entry("30261102_0", &sample(93), "c", false);
+        format!("file ROM/1/a.DAT {{\r\n{a1}\r\n{a2}\r\n}}\r\nfile ROM/1/b.DAT {{\r\n{b1}\r\n}}\r\nfile ROM/1/c.DAT {{\r\n{c2}\r\n}}\r\nend\r\ntail stays\r\n")
+    }
+
+    #[test]
+    fn a_list_cut_to_an_earlier_version_parses_as_that_versions_list() {
+        let text = two_version_list();
+        let october = |stamp: &str| stamp <= "30261006_0";
+        let cut = cut_list(&text, october);
+        assert!(cut.ends_with("end\r\ntail stays\r\n") && !cut.contains("c.DAT") && !cut.contains("30261102_0"), "{cut}");
+        let whole = parse(&text).unwrap();
+        let earlier = whole.clone().as_of(october);
+        let reparsed = parse(&cut).unwrap();
+        assert_eq!(earlier.files.len(), 2, "c.DAT didn't exist in October");
+        for (from_cut, from_list) in reparsed.files.iter().zip(&earlier.files) {
+            assert_eq!((&from_cut.path, &from_cut.versions), (&from_list.path, &from_list.versions));
+        }
+        // a.DAT's November bytes are remembered as official and newer, not as a modification.
+        assert_eq!(earlier.files[0].later, vec![whole.files[0].versions[1].sig]);
+        assert!(earlier.files[1].later.is_empty());
+        // Cutting at the newest version changes nothing.
+        assert_eq!(cut_list(&text, |_| true), text);
+        assert_eq!(whole.clone().as_of(|_| true), whole);
+    }
+
     fn sample(length: usize) -> Vec<u8> {
         (0..length)
             .map(|i| (i.wrapping_mul(19) ^ i.rotate_left(3)) as u8)
@@ -327,6 +416,7 @@ mod tests {
                 path: path.into(),
                 optional: false,
                 versions,
+                later: Vec::new(),
             });
         }
         text.push_str("file unused-empty-record {\n}\nend\nunfinished bytes after committed end");

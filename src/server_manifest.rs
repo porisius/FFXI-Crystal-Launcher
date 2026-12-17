@@ -515,25 +515,27 @@ pub(crate) fn update_hold(config: &Config, server: &str) -> Option<String> {
     })
 }
 
-/// The client version `server` requires before an account may play there, when the FFXI
-/// installation's `installed` version is older and the server has approved its players
-/// updating (its last manifest read). `None`: play on what is installed.
-pub(crate) fn update_before_play(config: &Config, server: &str, installed: &str) -> Option<String> {
+/// The FFXI client version `server` runs, when the installation's `installed` version isn't
+/// it (its last manifest read): a Play there installs that version first, older or newer, so
+/// one folder moves between servers on different clients (a dev and a live LandSandBoat,
+/// retail). `None`: play on what is installed.
+pub(crate) fn version_for_play(config: &Config, server: &str, installed: &str) -> Option<String> {
     let url = manifest_url(server)?;
     let bytes = fs::read(server_directory(config, url.host_str()?).join(MANIFEST_NAME)).ok()?;
     let client = parse(&bytes).ok()?.client?;
-    behind(&client, installed).then_some(client.required_version)
+    differs(&client, installed).then(|| client.required_version.trim().to_owned())
 }
 
-/// Whether `installed` is older than the version `client` requires (`client_verdict` would
-/// refuse it) and updating is allowed: the server has approved the new client. A version newer
-/// than an exact requirement is no reason to update: that wouldn't help.
-fn behind(client: &ClientInfo, installed: &str) -> bool {
+/// Whether `installed` isn't the version `client` names, compared the server's way (the year
+/// and month for LandSandBoat's own rule). A server that checks no version (VER_LOCK 0), or
+/// names none, takes whatever is installed. Approval (`update_approved`) is about moving past
+/// the server's version, so it doesn't matter for moving to it.
+fn differs(client: &ClientInfo, installed: &str) -> bool {
     let (required, installed) = (client.required_version.trim(), installed.trim());
-    if client.ver_lock == 0 || !client.update_approved || required.is_empty() || installed.is_empty() {
+    if client.ver_lock == 0 || required.is_empty() || installed.is_empty() {
         return false;
     }
-    version_key(client, installed) < version_key(client, required)
+    version_key(client, installed) != version_key(client, required)
 }
 
 /// Reads `server`'s manifest again and keeps it, as `refresh_known` does for every known server:
@@ -760,32 +762,33 @@ mod tests {
     }
 
     #[test]
-    fn a_play_updates_first_only_when_the_server_requires_a_newer_approved_client() {
+    fn a_play_moves_the_client_to_the_servers_version_only_when_it_differs() {
         let client = |required: &str, approved: bool, lock: u8, mode: &str| ClientInfo {
             required_version: required.into(), update_approved: approved, comparison_mode: mode.into(), ver_lock: lock,
         };
         // LandSandBoat's own rule: the year and month (first 6 characters).
-        assert!(behind(&client("30261210_0", true, 2, "lsb-month"), "30261106_1"));
-        assert!(!behind(&client("30261210_0", true, 2, "lsb-month"), "30261201_0"), "same month is enough");
-        assert!(!behind(&client("30261210_0", true, 2, ""), "30261210_0"));
-        assert!(!behind(&client("30261106_0", true, 2, "lsb-month"), "30261210_0"), "newer installed");
+        assert!(differs(&client("30261210_0", true, 2, "lsb-month"), "30261106_1"));
+        assert!(!differs(&client("30261210_0", true, 2, "lsb-month"), "30261201_0"), "same month is enough");
+        assert!(!differs(&client("30261210_0", true, 2, ""), "30261210_0"));
+        assert!(differs(&client("30261106_0", true, 2, "lsb-month"), "30261210_0"), "newer installed goes back");
         // Exact: the whole version, and only an older install updates.
-        assert!(behind(&client("30261210_1", true, 1, "exact"), "30261210_0"));
-        assert!(!behind(&client("30261210_0", true, 1, "exact"), "30261210_1"));
+        assert!(differs(&client("30261210_1", true, 1, "exact"), "30261210_0"));
+        assert!(differs(&client("30261210_0", true, 1, "exact"), "30261210_1"));
+        assert!(!differs(&client("30261210_0", true, 1, "exact"), "30261210_0"));
         // No version check, not approved, or nothing known: play on what is installed.
-        assert!(!behind(&client("30261210_0", true, 0, "lsb-month"), "30261106_0"));
-        assert!(!behind(&client("30261210_0", false, 2, "lsb-month"), "30261106_0"));
-        assert!(!behind(&client("", true, 2, "lsb-month"), "30261106_0"));
-        assert!(!behind(&client("30261210_0", true, 2, "lsb-month"), ""));
+        assert!(!differs(&client("30261210_0", true, 0, "lsb-month"), "30261106_0"));
+        assert!(differs(&client("30261210_0", false, 2, "lsb-month"), "30261106_0"), "approval is about moving past it");
+        assert!(!differs(&client("", true, 2, "lsb-month"), "30261106_0"));
+        assert!(!differs(&client("30261210_0", true, 2, "lsb-month"), ""));
 
         let experiment = std::env::temp_dir().join(format!("crystal-play-update-{}", std::process::id()));
         let config = Config { experiment: experiment.clone(), ..Config::default() };
         let dir = private_servers(&experiment).join("ffxi.example.com");
         fs::create_dir_all(&dir).unwrap();
-        assert!(update_before_play(&config, "ffxi.example.com", "30261106_0").is_none(), "no manifest yet");
+        assert!(version_for_play(&config, "ffxi.example.com", "30261106_0").is_none(), "no manifest yet");
         fs::write(dir.join(MANIFEST_NAME), br#"{"schemaVersion":1,"client":{"requiredVersion":"30261210_0","updateApproved":true,"verLock":2}}"#).unwrap();
-        assert_eq!(update_before_play(&config, "FFXI.example.com", "30261106_0").as_deref(), Some("30261210_0"));
-        assert!(update_before_play(&config, "ffxi.example.com", "30261210_0").is_none());
+        assert_eq!(version_for_play(&config, "FFXI.example.com", "30261106_0").as_deref(), Some("30261210_0"));
+        assert!(version_for_play(&config, "ffxi.example.com", "30261210_0").is_none());
         fs::remove_dir_all(&experiment).unwrap();
     }
 

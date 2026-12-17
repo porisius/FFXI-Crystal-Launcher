@@ -186,7 +186,10 @@ pub(crate) fn report_after_operation(install: &Path, files: &crate::updater::Rep
         }
         return result;
     }
-    let mut result = report_with_remote(install, &files.version);
+    // An earlier version installed on purpose (Downloads, a private server's Play): the
+    // official one is still the newest, so the folder shows as behind it.
+    let official = if files.official.is_empty() { &files.version } else { &files.official };
+    let mut result = report_with_remote(install, official);
     // "Verified" only when every file was read and is official: a routine update checks
     // only what it changes (sizes for the rest), so it vouches for the version, not for
     // every file, and a modification it left in place is not an official file.

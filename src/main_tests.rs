@@ -2160,6 +2160,15 @@ fn a_private_servers_update_hold_stops_the_game_update_in_its_folder() {
     assert!(app.maintenance.is_none());
     assert!(app.status.contains("ffxi.example.test") && app.status.contains("on hold"), "{}", app.status);
     assert!(app.update_hold(&root.join("Other FFXI")).is_none(), "another folder is not held");
+    // Any player may go past it: Downloads offers "Update anyway".
+    assert!(app.hold_override);
+    let _ = app.update(Message::UpdateAnyway);
+    assert_eq!(app.maintenance, Some(MaintenanceKind::Update), "{}", app.status);
+    assert!(app.status.contains("installs that version again") && !app.hold_override, "{}", app.status);
+    app.maintenance = None;
+    // A server with a client mirror gets its version back on its next Play: no hold.
+    std::fs::write(dir.join("manifest.json"), br#"{"schemaVersion":1,"client":{"requiredVersion":"30261006_0","updateApproved":false},"clientMirror":{"objectsUrl":"https://ffxi.example.test/client/objects"}}"#).unwrap();
+    assert!(app.update_hold(&folder).is_none());
     std::fs::write(dir.join("manifest.json"), br#"{"schemaVersion":1,"client":{"requiredVersion":"30261006_0","updateApproved":true}}"#).unwrap();
     assert!(app.update_hold(&folder).is_none());
     std::fs::remove_dir_all(&root).unwrap();
@@ -2196,6 +2205,7 @@ fn a_private_play_updates_the_game_the_server_requires_then_starts() {
     assert!(app.update_scope().1, "the game's update, whatever the last version check said");
     assert!(app.launches.as_ref().unwrap().is_empty(), "nothing starts on the old client");
     assert!(app.accounts[1].status.contains("ffxi.example.test needs (30261210_0)") && !app.accounts[1].problem, "{}", app.accounts[1].status);
+    assert!(app.version_in_flight.as_ref().is_some_and(|(folder, stamp)| play_update::same_folder(folder, &game) && stamp == "30261210_0"));
     // The other account's Play joins that update.
     app.play(vec![second.clone()]);
     assert_eq!(app.private_after_update.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(), [first.clone(), second.clone()]);
@@ -2230,13 +2240,12 @@ fn a_private_play_whose_update_fails_or_falls_short_starts_nothing() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-/// A server that doesn't check the version, hasn't approved the new client, or is satisfied
-/// with what is installed: Play starts at once, as before.
+/// A server that doesn't check the version or is satisfied with what is installed: Play starts
+/// at once, as before.
 #[test]
 fn a_private_play_starts_at_once_when_no_update_is_needed_or_allowed() {
     for (label, installed, manifest) in [
         ("private-current", "30261201_0", NEEDS_DECEMBER),
-        ("private-held", "30261106_0", r#"{"schemaVersion":1,"client":{"requiredVersion":"30261210_0","updateApproved":false,"verLock":2}}"#),
         ("private-unlocked", "30261106_0", r#"{"schemaVersion":1,"client":{"requiredVersion":"30261210_0","updateApproved":true,"verLock":0}}"#),
     ] {
         let (mut app, root, _game, first, _) = private_update_app(label, installed, manifest);
@@ -5347,4 +5356,49 @@ fn every_play_path_sends_character_select_to_the_loader() {
     assert_eq!((plan.auto_login, plan.dismiss_disconnect), (on, false));
     drop(features);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// One folder moving between servers on different clients (a dev LSB, a live one, retail): a
+/// Play installs the version its server runs, older or newer than what is there, whether or
+/// not the server approved the newest client; another server's Play doesn't join that Update.
+#[test]
+fn a_private_play_moves_the_folder_to_its_servers_version_either_way() {
+    const NEEDS_NOVEMBER: &str = r#"{"schemaVersion":1,"client":{"requiredVersion":"30261106_0","updateApproved":false,"verLock":2}}"#;
+    let (mut app, root, game, first, _) = private_update_app("private-back", "30261210_0", NEEDS_NOVEMBER);
+    app.play(vec![first.clone()]);
+    assert_eq!(app.maintenance, Some(MaintenanceKind::Update), "{}", app.status);
+    assert!(app.version_in_flight.as_ref().is_some_and(|(folder, stamp)| play_update::same_folder(folder, &game) && stamp == "30261106_0"));
+    assert!(app.launches.as_ref().unwrap().is_empty());
+    // Another server on December, same folder: it waits for this Update instead of joining it.
+    app.accounts[2].account.server = "dev.example.test".into();
+    let dev = app.config.experiment.join("iced-launcher").join("private-servers").join("dev.example.test");
+    std::fs::create_dir_all(&dev).unwrap();
+    std::fs::write(dev.join("manifest.json"), NEEDS_DECEMBER).unwrap();
+    let second = app.accounts[2].key.clone();
+    app.play(vec![second.clone()]);
+    assert!(!app.private_after_update.iter().any(|(key, _)| *key == second));
+    assert!(app.accounts[2].problem && app.accounts[2].status.contains("Press Play again"), "{}", app.accounts[2].status);
+    // November installed: the first starts.
+    std::fs::write(game.join("patch.ver"), patch::encode_applied_record("30261106_0", 1).unwrap()).unwrap();
+    let _ = app.update(Message::MaintenanceFinished(MaintenanceKind::Update, Ok("Updated".into()), None));
+    assert_eq!(app.launches.as_ref().unwrap().iter().map(|launch| launch.0.clone()).collect::<Vec<_>>(), [vec![first.clone()]]);
+    assert!(app.version_in_flight.is_none());
+    // Now the dev account's Play moves it forward to December.
+    app.accounts[2].problem = false;
+    app.play(vec![second.clone()]);
+    assert!(app.version_in_flight.as_ref().is_some_and(|(_, stamp)| stamp == "30261210_0"), "{}", app.accounts[2].status);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Settings → System "Open PlayOnline ahead of time": off, no account parks; back on, they do.
+#[test]
+fn warm_start_off_parks_nothing() {
+    let mut app = app();
+    app.viewer = Some(viewer_report(patch::PatchState::Current));
+    assert!(app.settings.warm_start, "on by default");
+    assert_eq!(app.park_keys().len(), 3);
+    let _ = app.update(Message::WarmStart(false));
+    assert!(!app.settings.warm_start && app.park_keys().is_empty());
+    let _ = app.update(Message::WarmStart(true));
+    assert_eq!(app.park_keys().len(), 3);
 }

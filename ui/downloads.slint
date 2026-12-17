@@ -7,7 +7,7 @@
 import { Theme } from "theme.slint";
 import { View, Ink } from "state.slint";
 import { Downloads, DlPart } from "downloads_state.slint";
-import { Glyph, Icon, Pressable, Control, Tone, IconButton, Rule, ScrollThumb, Field, FormLabel, Note, Bar, SmallButton, Spinner, SectionHeader, Panel, CrystalGauge, Segmented, QuietButton } from "widgets.slint";
+import { Glyph, Icon, Pressable, Control, Tone, IconButton, Rule, ScrollThumb, Field, FormLabel, Note, Bar, SmallButton, Spinner, SectionHeader, Panel, CrystalGauge, Segmented, QuietButton, Select } from "widgets.slint";
 import { PrereqBanner } from "home.slint";
 
 export { Downloads }
@@ -288,6 +288,24 @@ component InstalledSection inherits VerticalLayout {
             act => { Downloads.update-game(); }
         }
         if Downloads.install.patch-detail != "": Under { text: Downloads.install.patch-detail; }
+        // Any version the official list still holds (a private server's Play installs its own).
+        if Downloads.versions.length > 1: Line {
+            Icon { cross-axis-self-alignment: center; glyph: Glyph.clock; size: 16px; tint: Theme.sub; }
+            Text { width: Col.title; text: Downloads.strings.client-version; font-size: Theme.type-state; font-weight: 500; color: Theme.ink; vertical-alignment: center; overflow: elide; }
+            Select {
+                horizontal-stretch: 1;
+                cross-axis-self-alignment: center;
+                items: Downloads.versions;
+                current: Downloads.install.version-index;
+                picked(index) => { Downloads.version-picked(index); }
+            }
+            SmallButton {
+                cross-axis-self-alignment: center;
+                text: Downloads.strings.install-version;
+                enabled: Downloads.install.can-install-version;
+                clicked => { Downloads.install-version(); }
+            }
+        }
         InfoLine {
             glyph: Downloads.install.viewer-state-glyph;
             tone: View.tone(Downloads.install.viewer-state-ink);

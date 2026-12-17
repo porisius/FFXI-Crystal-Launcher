@@ -38,6 +38,8 @@ struct State {
     manual_steps: Joined<[&'static str; 4]>,
     can_check: bool,
     can_repair: bool,
+    /// "Update anyway" in place of Update (`App::hold_override`).
+    hold_override: bool,
     can_install: bool,
     can_setup: bool,
     can_cancel: bool,
@@ -54,6 +56,7 @@ struct State {
     /// Each card's controls, by `prereq-act`'s order.
     prereq_actions: Vec<[Option<crate::prereqs::Msg>; 6]>,
     parts: Rc<VecModel<DlPart>>,
+    versions: Rc<VecModel<SharedString>>,
     cards: Rc<VecModel<PrereqCard>>,
 }
 
@@ -81,6 +84,7 @@ where
     let state = State::default();
     let dl = ui.global::<Downloads>();
     dl.set_parts(ModelRc::from(state.parts.clone()));
+    dl.set_versions(ModelRc::from(state.versions.clone()));
     dl.set_prereq_cards(ModelRc::from(state.cards.clone()));
     STATE.with(|cell| *cell.borrow_mut() = Some(state));
 
@@ -89,7 +93,9 @@ where
     dl.on_toggle_troubleshooting(|| send(Message::ToggleTroubleshooting));
     dl.on_check_files(|| act(|s| s.can_check.then_some(Message::StartMaintenance(MaintenanceKind::Check))));
     dl.on_repair_files(|| act(|s| s.can_repair.then_some(Message::StartMaintenance(MaintenanceKind::Repair))));
-    dl.on_update_game(|| act(|s| s.can_repair.then_some(Message::StartMaintenance(MaintenanceKind::Update))));
+    dl.on_update_game(|| act(|s| s.can_repair.then(|| if s.hold_override { Message::UpdateAnyway } else { Message::StartMaintenance(MaintenanceKind::Update) })));
+    dl.on_version_picked(|index| { if let Ok(index) = usize::try_from(index) { send(Message::PickVersion(index)); } });
+    dl.on_install_version(|| act(|s| s.can_repair.then_some(Message::InstallVersion)));
     dl.on_cancel(|| act(|s| s.can_cancel.then_some(Message::CancelMaintenance)));
     dl.on_installer_edited(|value| act(|s| s.installer_editable.then(|| Message::InstallerPathChanged(value.into()))));
     dl.on_installer_accepted(|| send(Message::SelectInstallerPath));
@@ -173,6 +179,8 @@ fn strings() -> DlStrings {
         confirm_first: t("Confirm this folder before starting").into(),
         ffxi: t("FINAL FANTASY XI").into(),
         playonline: t("PlayOnline").into(),
+        client_version: t("Client version").into(),
+        install_version: t("Install this version").into(),
         installed_version: t("Installed version").into(),
         latest_version: t("Latest version").into(),
         version_status: t("Version status").into(),
@@ -231,6 +239,7 @@ fn installation(dl: &Downloads, app: &App, state: &mut State, private: &Private)
     let can_repair = can_check && !update_blocked && app.vault_ready;
     state.can_check = can_check;
     state.can_repair = can_repair;
+    state.hold_override = app.hold_override;
 
     let no_folder = app.settings.install_path.trim().is_empty();
     let folder = if no_folder { t("Not selected").to_owned() } else { crate::privacy::mask_path(&app.settings.install_path) };
@@ -291,7 +300,7 @@ fn installation(dl: &Downloads, app: &App, state: &mut State, private: &Private)
         state_glyph,
         state_ink,
         state_text: state_text.into(),
-        update_label: if offer_update && idle { t("Update") } else { "" }.into(),
+        update_label: if !idle { "" } else if app.hold_override { t("Update anyway") } else if offer_update { t("Update") } else { "" }.into(),
         can_update: can_repair,
         patch_detail: private.text(app.patch.as_ref().map_or("", |report| report.detail.as_str())).into(),
         viewer_folder: viewer_folder.into(),
@@ -308,8 +317,13 @@ fn installation(dl: &Downloads, app: &App, state: &mut State, private: &Private)
         can_check,
         can_repair,
         close_clients: can_check && update_blocked,
+        version_index: app.version_choice as i32,
+        can_install_version: can_repair && idle,
     };
     put!(dl, get_install, set_install, install);
+    sync_model(&state.versions, app.known_versions.iter().enumerate()
+        .map(|(i, stamp)| if i == 0 { tf("{version} (newest)", &[("version", stamp)]).into() } else { SharedString::from(stamp.as_str()) })
+        .collect());
 }
 
 // ---- the page's helpers ----

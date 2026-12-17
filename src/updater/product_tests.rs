@@ -80,7 +80,8 @@ fn idle(_: &Path) -> Result<(), String> { Ok(()) }
 fn history(product: Product, path: &str, bytes: &[u8]) -> FileHistory {
     let stamp = match product { Product::Viewer => "20110829_E", Product::Ffxi => "30260904_1" };
     FileHistory { path: path.into(), optional: false, versions: vec![manifest::Version { stamp: stamp.into(), sig: FileSig::of(bytes),
-        direct: format!("{stamp}/Direct/{path}.slc"), direct_len: bytes.len() as u64, indirect: None }] }
+        direct: format!("{stamp}/Direct/{path}.slc"), direct_len: bytes.len() as u64, indirect: None }],
+        later: Vec::new() }
 }
 
 fn prepared(product: Product, root: PathBuf, manifest: Manifest, data: &[u8]) -> PreparedUpdate {

@@ -232,6 +232,7 @@ pub(super) fn wire(ui: &MainWindow) {
     view.on_set_nav(|on| emit(Message::ControllerNavigation(on)));
     view.on_set_sign_in(|on| emit(Message::AutoSignIn(on)));
     view.on_set_keep(|on| emit(Message::SignInAfterGame(on)));
+    view.on_set_warm(|on| emit(Message::WarmStart(on)));
     view.on_set_instant(|on| emit(Message::CloseGamesInstantly(on)));
     view.on_set_item_search(|on| emit(Message::ItemSearch(on)));
     view.on_set_start(|on| emit(Message::StartWithWindows(on)));
@@ -482,6 +483,8 @@ fn strings() -> SettingsStrings {
         sign_in_note: t("Accounts with a one-time password sign in when you press Play, unless they have an authenticator key.").into(),
         keep_label: t("Keep PlayOnline signed in after FFXI closes").into(),
         keep_note: t("Keeps the session for the next Play. Applies to new sign-ins.").into(),
+        warm_label: t("Open PlayOnline ahead of time for retail accounts").into(),
+        warm_note: t("Sign in and Play start almost at once. Nothing is sent to Square Enix until you press one.").into(),
         instant_label: t("Close games instantly").into(),
         instant_note: t("Ends the game at once, like Windower's terminate.").into(),
         item_search_label: t("Item and wiki search").into(),
@@ -659,6 +662,7 @@ fn system(view: &SettingsView, app: &App, state: &mut State) {
         nav: set.controller_navigation,
         sign_in: set.auto_sign_in,
         keep: set.sign_in_after_game,
+        warm: set.warm_start,
         instant: set.close_games_instantly,
         item_search: set.item_search,
         start: set.start_with_windows,

@@ -989,7 +989,7 @@ mod tests {
         let dir = temp("damaged-zlib");
         let history = FileHistory { path: "ROM5/5/113.DAT".into(), optional: false, versions: vec![manifest::Version {
             stamp: "30210706_0".into(), sig: FileSig::of(&file), direct: "30210706_0/Direct/ROM5/5/113.DAT.slc".into(),
-            direct_len: payload.len() as u64, indirect: None }] };
+            direct_len: payload.len() as u64, indirect: None }], later: Vec::new() };
         let cache = dir.join("staged.bin");
         let error = finish(&dir, &history, &Action::Direct, vec![Done::Ram(payload)], &cache, &Operation::new()).unwrap_err();
         assert!(error.starts_with("ROM5/5/113.DAT: "), "{error}");

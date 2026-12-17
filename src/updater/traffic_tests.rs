@@ -167,13 +167,13 @@ fn update_fixture(root: &Path) -> (Manifest, HashMap<String, Vec<u8>>) {
     let m = Manifest { files: vec![
         FileHistory { path: "delta.DAT".into(), optional: false, versions: vec![
             version(OLD, &base, "delta.DAT", base.len() as u64 + 1, None),
-            version(NEW, &patched, "delta.DAT", patched.len() as u64 + 1, Some(delta.len() as u64))] },
+            version(NEW, &patched, "delta.DAT", patched.len() as u64 + 1, Some(delta.len() as u64))], later: Vec::new() },
         FileHistory { path: "ROM/1/big.DAT".into(), optional: false, versions: vec![
-            version(NEW, &big, "ROM/1/big.DAT", big.len() as u64 + 1, None)] },
+            version(NEW, &big, "ROM/1/big.DAT", big.len() as u64 + 1, None)], later: Vec::new() },
         FileHistory { path: "same.DAT".into(), optional: false, versions: vec![
-            version(OLD, &same, "same.DAT", same.len() as u64 + 1, None)] },
+            version(OLD, &same, "same.DAT", same.len() as u64 + 1, None)], later: Vec::new() },
         FileHistory { path: "small.DAT".into(), optional: false, versions: vec![
-            version(NEW, &small, "small.DAT", small.len() as u64 + 1, None)] },
+            version(NEW, &small, "small.DAT", small.len() as u64 + 1, None)], later: Vec::new() },
     ] };
     let mut files = HashMap::new();
     files.insert(format!("{NEW}/Indirect/delta.DAT.olc"), delta);
@@ -320,7 +320,7 @@ async fn a_combined_update_finishes_playonline_before_ffxis_patch_service_hears_
     let path = "viewer/com/app.dll";
     let viewer_list = Manifest { files: vec![FileHistory { path: path.into(), optional: false, versions: vec![
         version(VIEWER_OLD, app_old, path, app_old.len() as u64 + 1, None),
-        version(VIEWER_NEW, app_new, path, app_new.len() as u64 + 1, None)] }] };
+        version(VIEWER_NEW, app_new, path, app_new.len() as u64 + 1, None)], later: Vec::new() }] };
     let viewer_files = HashMap::from([(format!("{VIEWER_NEW}/Direct/{path}.slc"), [&[1u8][..], app_new].concat())]);
     let viewer_server = serve_for(Product::Viewer, VIEWER_NEW, manifest_text(&viewer_list).as_bytes(), viewer_files);
     let game = root("combined-ffxi");
@@ -365,7 +365,7 @@ fn viewer_fixture(label: &str) -> (PathBuf, FakeServer) {
         fs::write(pol.join(&path), &old).unwrap();
         list.files.push(FileHistory { path: path.clone(), optional: false, versions: vec![
             version(VIEWER_OLD, &old, &path, old.len() as u64 + 1, None),
-            version(VIEWER_NEW, &new, &path, new.len() as u64 + 1, None)] });
+            version(VIEWER_NEW, &new, &path, new.len() as u64 + 1, None)], later: Vec::new() });
         files.insert(format!("{VIEWER_NEW}/Direct/{path}.slc"), [&[1u8][..], &new].concat());
     }
     let seed = crate::patch::applied_seed_for(&pol, Product::Viewer).unwrap();
@@ -474,7 +474,7 @@ fn many_files(count: usize, size: usize) -> (Manifest, HashMap<String, Vec<u8>>,
         let v = version(NEW, &data, &path, data.len() as u64 + 1, None);
         files.insert(v.direct.clone(), [&[1u8][..], &data].concat());
         planned.push(Planned { index: i, action: Action::Direct, original: None, keep: false });
-        m.files.push(FileHistory { path, optional: false, versions: vec![v] });
+        m.files.push(FileHistory { path, optional: false, versions: vec![v], later: Vec::new() });
     }
     (m, files, planned)
 }
@@ -541,7 +541,7 @@ async fn pool(server: &str, root: &Path, m: &Manifest, planned: &[Planned], op: 
 fn one_file(path: &str, content: &[u8]) -> (Manifest, Vec<Planned>, HashMap<String, Vec<u8>>) {
     let v = version(NEW, content, path, content.len() as u64 + 1, None);
     let files = HashMap::from([(v.direct.clone(), [&[1u8][..], content].concat())]);
-    (Manifest { files: vec![FileHistory { path: path.into(), optional: false, versions: vec![v] }] },
+    (Manifest { files: vec![FileHistory { path: path.into(), optional: false, versions: vec![v], later: Vec::new() }] },
         vec![Planned { index: 0, action: Action::Direct, original: None, keep: false }], files)
 }
 
@@ -652,7 +652,7 @@ async fn check_reads_the_installed_list_and_never_contacts_the_server() {
 /// kind of file a routine update meets.
 fn plan_fixture(root: &Path) -> (Manifest, Manifest) {
     let mut new = Manifest::default();
-    let add = |new: &mut Manifest, path: &str, versions: Vec<manifest::Version>| new.files.push(FileHistory { path: path.into(), optional: false, versions });
+    let add = |new: &mut Manifest, path: &str, versions: Vec<manifest::Version>| new.files.push(FileHistory { path: path.into(), optional: false, versions, later: Vec::new() });
     let bytes = |label: &str, n: usize| -> Vec<u8> { label.bytes().cycle().take(n).collect() };
     for (index, case) in ["current", "changed-old", "changed-missing", "unchanged-missing", "unchanged-resized",
         "new-file", "changed-modified", "unchanged-modified-resized", "changed-current"].into_iter().enumerate() {
@@ -1390,7 +1390,7 @@ async fn pipelined_zlib_files_assemble_exactly_from_split_and_coalesced_replies(
             let v = manifest::Version { direct_len: payload.len() as u64, ..v };
             files.insert(v.direct.clone(), payload);
             planned.push(Planned { index: i, action: Action::Direct, original: None, keep: false });
-            m.files.push(FileHistory { path, optional: false, versions: vec![v] });
+            m.files.push(FileHistory { path, optional: false, versions: vec![v], later: Vec::new() });
         }
         assert!(m.files.iter().filter(|h| h.current().direct_len > 0x10000).count() > 10, "multi-chunk transfers");
         let (addr, log) = pipe_server(files, script);
@@ -1448,7 +1448,7 @@ async fn pipelined_pool_stress_at_live_scale() {
         let v = manifest::Version { direct_len: payload.len() as u64, ..v };
         files.insert(v.direct.clone(), payload);
         planned.push(Planned { index: i, action: Action::Direct, original: None, keep: false });
-        m.files.push(FileHistory { path, optional: false, versions: vec![v] });
+        m.files.push(FileHistory { path, optional: false, versions: vec![v], later: Vec::new() });
     }
     eprintln!("{} MB", total >> 20);
     let (addr, _log) = pipe_server(files, Script { trickle: Some((1460, Duration::ZERO)), ..Default::default() });
@@ -1482,4 +1482,92 @@ async fn a_file_that_fails_verification_is_asked_again_alone_while_others_stay_p
     assert!(asked[again..].iter().filter(|a| a.path == bad).all(|a| a.batch == 1), "asked alone the second time");
     assert!(asked[again..].iter().any(|a| a.path != bad && a.batch > 1), "the other files stay pipelined after it");
     fs::remove_dir_all(root).unwrap();
+}
+
+// ---- installing another version (Downloads → Version) ----
+
+/// A two-version list: a.DAT changed at NEW, b.DAT added at NEW, c.DAT unchanged since OLD.
+fn version_fixture() -> (Manifest, [Vec<u8>; 4]) {
+    let (a0, a1, b1, c0) = (b"a at the old version".to_vec(), b"a at the new version!".to_vec(), b"b added later".to_vec(), b"c never changed".to_vec());
+    let file = |path: &str, versions: Vec<manifest::Version>| FileHistory { path: path.into(), optional: false, versions, later: Vec::new() };
+    let m = Manifest { files: vec![
+        file("a.DAT", vec![version(OLD, &a0, "a.DAT", a0.len() as u64 + 1, None), version(NEW, &a1, "a.DAT", a1.len() as u64 + 1, None)]),
+        file("b.DAT", vec![version(NEW, &b1, "b.DAT", b1.len() as u64 + 1, None)]),
+        file("c.DAT", vec![version(OLD, &c0, "c.DAT", c0.len() as u64 + 1, None)]),
+    ] };
+    (m, [a0, a1, b1, c0])
+}
+
+/// One FFXI Update of `root` against `server`, installing `target` when given.
+async fn update_to(root: &Path, server: &FakeServer, target: Option<&str>) -> Result<CombinedReport, String> {
+    set_target(root, target.map(str::to_owned));
+    let result = run_combined_at(None, Some(root.to_path_buf()), Mode::Update, Operation::new(),
+        ("127.0.0.1:9", &server.addr), |_| Ok(())).await.map_err(|failure| failure.message);
+    set_target(root, None);
+    result
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_earlier_version_installs_over_the_newest_and_the_newest_comes_back() {
+    let root = root("version-back");
+    let (m, [a0, a1, b1, c0]) = version_fixture();
+    for (path, data) in [("a.DAT", &a1), ("b.DAT", &b1), ("c.DAT", &c0)] { fs::write(root.join(path), data).unwrap(); }
+    let stored = |data: &[u8]| [&[1u8][..], data].concat();
+    let files = HashMap::from([
+        (format!("{OLD}/Direct/a.DAT.slc"), stored(&a0)),
+        (format!("{NEW}/Direct/a.DAT.slc"), stored(&a1)),
+    ]);
+    let server = serve(NEW, manifest_text(&m).as_bytes(), files);
+
+    // Back to OLD: a.DAT is OLD's again, b.DAT (added since) stays, c.DAT is untouched, and
+    // the installed list and version are OLD's.
+    let report = update_to(&root, &server, Some(OLD)).await.unwrap();
+    assert!(report.game.as_ref().is_some_and(|r| r.verified && r.version == OLD && r.official == NEW));
+    assert_eq!(fs::read(root.join("a.DAT")).unwrap(), a0);
+    assert_eq!(fs::read(root.join("b.DAT")).unwrap(), b1);
+    assert_eq!(fs::read(root.join("c.DAT")).unwrap(), c0);
+    assert_eq!(crate::patch::installed_for_request(&root), OLD);
+    let installed = read_installed_list(&root).unwrap().expect("patch.cfg written");
+    let installed = parse_list(Product::Ffxi, &installed).unwrap();
+    assert_eq!(Product::Ffxi.latest_stamp(&installed), Some(OLD));
+    assert!(!installed.files.iter().any(|h| h.path == "b.DAT"));
+    assert_eq!(file_requests(&server.seen(), |_| true), [(format!("{OLD}/Direct/a.DAT.slc"), 0, a0.len() as u32 + 1)]);
+    // What was read is remembered for the next scan (`scan_cache`).
+    assert!(root.join(".xi-updater/scan-cache.json").is_file());
+    // The picker still offers both: the newest official list was saved.
+    assert_eq!(known_versions(&root), [NEW, OLD]);
+
+    // And forward again with a plain Update.
+    let report = update_to(&root, &server, None).await.unwrap();
+    assert!(report.game.as_ref().is_some_and(|r| r.version == NEW && r.official.is_empty()));
+    assert_eq!(fs::read(root.join("a.DAT")).unwrap(), a1);
+    assert_eq!(fs::read(root.join("b.DAT")).unwrap(), b1);
+    assert_eq!(crate::patch::installed_for_request(&root), NEW);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_earlier_version_no_source_holds_changes_nothing() {
+    let root = root("version-missing");
+    let (m, [_, a1, b1, c0]) = version_fixture();
+    for (path, data) in [("a.DAT", &a1), ("b.DAT", &b1), ("c.DAT", &c0)] { fs::write(root.join(path), data).unwrap(); }
+    let server = serve(NEW, manifest_text(&m).as_bytes(), HashMap::new());
+    assert!(update_to(&root, &server, Some(OLD)).await.is_err());
+    assert_eq!(fs::read(root.join("a.DAT")).unwrap(), a1);
+    assert!(!root.join("patch.ver").exists());
+    // A version the list never held is refused before any file is fetched.
+    let error = update_to(&root, &server, Some("30200101_0")).await.err().expect("an unlisted version is refused");
+    assert!(error.contains("30200101_0"), "{error}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A target set for one folder is never taken by an update of another.
+#[test]
+fn a_target_belongs_to_its_folder() {
+    let (mine, other) = (Path::new(r"C:\Games\FFXI-old"), Path::new(r"C:\Games\FFXI"));
+    set_target(mine, Some(OLD.into()));
+    assert_eq!(take_target(other), None);
+    set_target(other, None);
+    assert_eq!(take_target(mine).as_deref(), Some(OLD));
+    assert_eq!(take_target(mine), None);
 }

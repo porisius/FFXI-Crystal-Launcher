@@ -7,6 +7,7 @@ mod lz;
 mod manifest;
 pub(crate) mod mirror;
 mod installer_baseline;
+mod scan_cache;
 pub(crate) mod polp;
 #[cfg(test)]
 mod live_test;
@@ -202,6 +203,9 @@ pub struct Report {
     /// The plan read every file in full (not only what the update changes), so a verified
     /// commit vouches for every official file.
     pub all_files_checked: bool,
+    /// The newest official version, when this update installed an earlier one (`set_target`);
+    /// empty otherwise.
+    pub official: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,6 +399,10 @@ async fn prepare_with(product: Product, install: PathBuf, mode: Mode, operation:
             else { crate::patch::applied_seed_for(&root, product)? })
     };
     let installed = crate::patch::installed_for_request_for(&root, product);
+    // Downloads → Version: an FFXI Update to an earlier (or any listed) version. Never a Play's.
+    let target = if product == Product::Ffxi && mode == Mode::Update && play.is_none() { take_target(&install) } else { None };
+    // The newest official version, when an earlier one is installed instead.
+    let mut targeted: Option<String> = None;
     let (version, text, manifest) = if mode == Mode::Check {
         // Check compares the files with the installed file list (the patch.cfg the last
         // update wrote) and never contacts Square Enix: stock has no such request.
@@ -432,7 +440,27 @@ async fn prepare_with(product: Product, install: PathBuf, mode: Mode, operation:
         if product.latest_stamp(&manifest) != Some(version.as_str()) {
             return Err(t("Official version changed while fetching the manifest; retry").into());
         }
-        (version, text, manifest)
+        if product == Product::Ffxi {
+            if let Ok(path) = confined(&root, OFFICIAL_LIST) { let _ = fs::write(path, &text); }
+        }
+        match target.filter(|target| *target != version) {
+            // The list as it stood at that version: each file at its version then, newer official
+            // bytes recognised as such (`FileHistory::later`), files added since left alone. What
+            // the commit writes (patch.cfg, patch.ver) is that version's.
+            Some(target) => {
+                let order = product.stamp_order(&target)
+                    .filter(|_| manifest.files.iter().flat_map(|history| &history.versions).any(|version| version.stamp == target))
+                    .ok_or_else(|| tf("Version {version} is not in the official file list.", &[("version", &target)]))?;
+                let keep = |stamp: &str| product.stamp_order(stamp).is_some_and(|stamp| stamp <= order);
+                let listed = std::str::from_utf8(&text).map_err(|_| t("Official manifest is not UTF-8"))?;
+                let cut = manifest::cut_list(listed, keep).into_bytes();
+                let manifest = manifest.as_of(keep);
+                validate_manifest_for(product, &manifest)?;
+                targeted = Some(version);
+                (target, cut, manifest)
+            }
+            None => (version, text, manifest),
+        }
     };
     let manifest = product.deployment(&root, manifest)?;
     operation.progress(Stage::Manifest, 1, 1, tf("{count} files, version {version}",
@@ -446,24 +474,34 @@ async fn prepare_with(product: Product, install: PathBuf, mode: Mode, operation:
     // A routine FFXI update checks only what changed (Phase 3). Everything else is a full
     // scan: Check, Repair, a fresh install, a list that is not the installed version's, a
     // pending full check (interrupted or failed update), or any failure of the plan.
-    let applied = (scan_mode == Mode::Update && product == Product::Ffxi && !full_check_due(&root))
+    let applied = (scan_mode == Mode::Update && product == Product::Ffxi && !full_check_due(&root) && targeted.is_none())
         .then(|| applied_list(&root, product, installed.as_deref())).flatten();
+    // FFXI's scan cache (`scan_cache`): an Update reads only what changed since it was last
+    // read; Check and Repair read everything and refresh it.
+    let cache_reads = scan_mode == Mode::Update && !full_check_due(&root);
     // The manifest moves to the scan's thread and comes back with the plan (no copy).
     let (((mut report, planned), full_scan), manifest) = tokio::task::spawn_blocking(move || {
+        let cache = (product == Product::Ffxi).then(|| scan_cache::ScanCache::load(&scan_root, cache_reads));
         let planned = (|| {
             if let Some(applied) = applied {
                 let workers = check_workers(&scan_root);
-                match plan_from_applied(product, &scan_root, &applied, &manifest, scan_mode, &scan_operation, workers) {
+                match plan_from_applied_cached(product, &scan_root, &applied, &manifest, scan_mode, &scan_operation, workers, cache.as_ref()) {
                     Ok(plan) => return Ok((plan, false)),
                     Err(error) if scan_operation.cancelled() => return Err(error),
                     Err(_) => {}
                 }
             }
-            scan_for(product, &scan_root, &manifest, scan_mode, &scan_operation, installed.as_deref()).map(|plan| (plan, true))
+            scan_operation.check_cancelled()?;
+            let workers = check_workers(&scan_root);
+            scan_with_workers_cached(product, &scan_root, &manifest, scan_mode, &scan_operation, workers, installed.as_deref(), cache.as_ref())
+                // A scan the cache answered for didn't read every file.
+                .map(|plan| (plan, cache.as_ref().is_none_or(|cache| cache.hits() == 0)))
         })();
+        if let Some(cache) = &cache { cache.save(&scan_root); }
         planned.map(|planned| (planned, manifest))
     }).await.map_err(|e| e.to_string())??;
     report.version = version;
+    report.official = targeted.clone().unwrap_or_default();
     if mode == Mode::Check {
         report.verified = report.current == report.total;
         let counts: [(&str, &dyn std::fmt::Display); 5] = [("total", &report.total), ("current", &report.current),
@@ -782,13 +820,13 @@ fn commit_with_guard(mut update: PreparedUpdate, ready: Vec<Ready>, operation: &
     let baseline = if update.product == Product::Ffxi { installer_baseline::load().ok() } else { None };
     let official = |path: &str, file: &LocalFile| update.manifest.files.iter()
         .find(|history| history.path.eq_ignore_ascii_case(path))
-        .is_some_and(|history| history.versions.iter().any(|version| version.sig == file.sig))
+        .is_some_and(|history| history.versions.iter().any(|version| version.sig == file.sig) || history.later.contains(&file.sig))
         || baseline.is_some_and(|baseline| baseline.matches(path, file.sig.len, file.md5));
     let applied = apply_keeping(&update.root, &ready, &keep, &official, operation, || {
         if full_verify {
             // Repair proves every official file, on the same worker pool as a check.
             let workers = file_check_workers(std::thread::available_parallelism().map_or(1, |n| n.get()), false);
-            let found = scan_signatures(&update.root, &update.manifest.files.iter().collect::<Vec<_>>(), operation, workers, Stage::Verify)?;
+            let found = scan_signatures(&update.root, &update.manifest.files.iter().collect::<Vec<_>>(), operation, workers, Stage::Verify, None)?;
             for (history, local) in update.manifest.files.iter().zip(found) {
                 if local.map(|file| file.sig) != Some(history.current().sig) {
                     return Err(tf("{path}: final file verification failed", &[("path", &history.path)]));
@@ -885,6 +923,22 @@ impl Downloads {
     fn file(&self, index: usize) -> FileProgress { self.file_scoped(index, self.operation.clone()) }
     fn file_scoped(&self, index: usize, operation: Operation) -> FileProgress {
         FileProgress { downloads: self.clone(), index, operation }
+    }
+    /// What file `index` is expected to send now.
+    fn size_of(&self, index: usize) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).files.get(index).map_or(0, |file| file.1)
+    }
+    /// The files a mirror will send whole, at their real lengths, in one step before any is
+    /// fetched: the total moves once instead of growing as each file starts.
+    fn resize_all(&self, sizes: &[(usize, u64)], detail: String) {
+        if sizes.is_empty() { return; }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for &(index, full_size) in sizes {
+            let Some(&(received, expected)) = state.files.get(index) else { continue };
+            state.files[index].1 = received + full_size;
+            state.total = state.total - (expected - received) + full_size;
+        }
+        self.operation.progress_bytes_rebased(Stage::Download, state.done, state.total, detail);
     }
 }
 impl FileProgress {
@@ -1024,6 +1078,7 @@ fn scan(
 
 /// The full scan: every file read in full. `installed` (the applied version) tells
 /// which files this update changes, for the modified-file rule; `None` counts all.
+#[cfg(test)]
 fn scan_for(product: Product, root: &Path, m: &Manifest, mode: Mode, op: &Operation, installed: Option<&str>) -> Result<(Report, Vec<Planned>), String> {
     op.check_cancelled()?;
     scan_with_workers_for(product, root, m, mode, op, check_workers(root), installed)
@@ -1049,7 +1104,14 @@ fn file_check_workers(available: usize, game_may_be_running: bool) -> usize {
 /// one a delta will patch, is classified from its real bytes. Classification and planning
 /// are `plan_from_signatures`', so the plan equals a full scan's whenever the size-checked
 /// files hold what the installed list says.
+#[cfg(test)]
 fn plan_from_applied(product: Product, root: &Path, installed: &Manifest, m: &Manifest, mode: Mode, op: &Operation, workers: usize) -> Result<(Report, Vec<Planned>), String> {
+    plan_from_applied_cached(product, root, installed, m, mode, op, workers, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_from_applied_cached(product: Product, root: &Path, installed: &Manifest, m: &Manifest, mode: Mode, op: &Operation, workers: usize,
+    cache: Option<&scan_cache::ScanCache>) -> Result<(Report, Vec<Planned>), String> {
     op.check_cancelled()?;
     let before: std::collections::HashMap<String, &FileHistory> = installed.files.iter()
         .map(|history| (history.path.to_ascii_lowercase(), history)).collect();
@@ -1074,7 +1136,7 @@ fn plan_from_applied(product: Product, root: &Path, installed: &Manifest, m: &Ma
         }
     }
     let subset: Vec<&FileHistory> = read.iter().map(|&index| &m.files[index]).collect();
-    for (local, &index) in scan_signatures(root, &subset, op, workers, Stage::Check)?.into_iter().zip(&read) {
+    for (local, &index) in scan_signatures(root, &subset, op, workers, Stage::Check, cache)?.into_iter().zip(&read) {
         signatures[index] = local;
     }
     plan_from_signatures(product, m, mode, op, signatures, &|index| changed[index], true)
@@ -1091,8 +1153,15 @@ fn scan_with_workers(
     scan_with_workers_for(Product::Ffxi, root, m, mode, op, workers, None)
 }
 
+#[cfg(test)]
 fn scan_with_workers_for(product: Product, root: &Path, m: &Manifest, mode: Mode, op: &Operation, workers: usize, installed: Option<&str>) -> Result<(Report, Vec<Planned>), String> {
-    let signatures = scan_signatures(root, &m.files.iter().collect::<Vec<_>>(), op, workers, Stage::Check)?;
+    scan_with_workers_cached(product, root, m, mode, op, workers, installed, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_with_workers_cached(product: Product, root: &Path, m: &Manifest, mode: Mode, op: &Operation, workers: usize, installed: Option<&str>,
+    cache: Option<&scan_cache::ScanCache>) -> Result<(Report, Vec<Planned>), String> {
+    let signatures = scan_signatures(root, &m.files.iter().collect::<Vec<_>>(), op, workers, Stage::Check, cache)?;
     // A PlayOnline Viewer without an installed version is a fresh install: its installer's
     // files are not in the retained patch history (and there is no installer baseline for
     // them), so they read as modified though nobody changed them. They are replaced like
@@ -1118,6 +1187,8 @@ fn plan_from_signatures(product: Product, m: &Manifest, mode: Mode, op: &Operati
     for (index, (h, local)) in m.files.iter().zip(signatures).enumerate() {
         op.check_cancelled()?;
         let matched = local.and_then(|file| h.versions.iter().rposition(|v| v.sig == file.sig));
+        // Official bytes newer than the version being installed (`FileHistory::later`).
+        let newer = matched.is_none() && local.is_some_and(|file| h.later.contains(&file.sig));
         if matched == Some(h.versions.len() - 1) {
             report.current += 1;
             continue;
@@ -1125,9 +1196,9 @@ fn plan_from_signatures(product: Product, m: &Manifest, mode: Mode, op: &Operati
         // Retained patch history omits some bytes from the official full
         // installer. Recognize those only by the pinned per-path full MD5 and
         // length, never by missing patch.ver, timestamps, or a local file list.
-        let stock = matched.is_none() && local.is_some_and(|file| baseline.is_some_and(|b|
+        let stock = matched.is_none() && !newer && local.is_some_and(|file| baseline.is_some_and(|b|
             b.matches(&h.path, file.sig.len, file.md5)));
-        let outdated = matched.is_some() || stock;
+        let outdated = matched.is_some() || stock || newer;
         if local.is_none() {
             report.missing += 1;
         } else if outdated {
@@ -1188,13 +1259,15 @@ fn plan_from_signatures(product: Product, m: &Manifest, mode: Mode, op: &Operati
 struct LocalFile { sig: FileSig, md5: [u8; 16] }
 
 /// `stage` is Check for planning or Verify for Repair's final verification, which
-/// also credits each file's verify work to the whole-update estimate.
+/// also credits each file's verify work to the whole-update estimate. `cache` answers for
+/// files unchanged since they were last read, and learns what is read (`scan_cache`).
 fn scan_signatures(
     root: &Path,
     files: &[&FileHistory],
     op: &Operation,
     workers: usize,
     stage: Stage,
+    cache: Option<&scan_cache::ScanCache>,
 ) -> Result<Vec<Option<LocalFile>>, String> {
     op.check_cancelled()?;
     op.progress(stage, 0, files.len() as u64, if stage == Stage::Verify { t("Verifying downloaded files") } else { t("Checking game files") });
@@ -1226,9 +1299,18 @@ fn scan_signatures(
                             op.check_cancelled()?;
                             let path = confined(root, &history.path)?;
                             match fs::metadata(&path) {
-                                Ok(metadata) if metadata.is_file() =>
-                                    local_file_with_buffer(&path, op, &mut buffer)
-                                        .map(|file| Some(without_local_laa(&path, history, file, op, &mut buffer))),
+                                Ok(metadata) if metadata.is_file() => {
+                                    let known = cache.and_then(|cache| cache.get(&history.path, &metadata));
+                                    let file = match known {
+                                        Some(file) => file,
+                                        None => {
+                                            let file = local_file_with_buffer(&path, op, &mut buffer)?;
+                                            if let Some(cache) = cache { cache.put(&history.path, &metadata, file); }
+                                            file
+                                        }
+                                    };
+                                    Ok(Some(without_local_laa(&path, history, file, op, &mut buffer)))
+                                }
                                 Ok(_) => Err(tf("{path} is not a regular file", &[("path", &path.display())])),
                                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                                 Err(e) => Err(format!("{}: {e}", path.display())),
@@ -1375,6 +1457,44 @@ struct Session {
     /// An exchange stopped partway (I/O error, timeout or cancel): the stream may still carry
     /// that reply, so nothing is sent on it again, and its close reads the rest first.
     broken: bool,
+}
+
+// ---- installing another version (Downloads → Version) ----
+
+/// The FFXI folder and version its next Update installs instead of the newest, set for one run
+/// by `set_target` right before it starts and cleared after it. Keyed by folder, so an update
+/// of any other folder (a Play's, a parallel test's) never takes it.
+static TARGET: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
+/// The newest official file list, saved by every FFXI update for the version picker: after an
+/// earlier version is installed, patch.cfg only knows the versions up to it.
+const OFFICIAL_LIST: &str = ".xi-updater/official-list.cfg";
+
+/// The version the next FFXI Update of `root` installs (`None`: the newest).
+pub(crate) fn set_target(root: &Path, stamp: Option<String>) {
+    let mut target = TARGET.lock().unwrap_or_else(|e| e.into_inner());
+    match stamp {
+        Some(stamp) => *target = Some((root.to_path_buf(), stamp)),
+        None => if target.as_ref().is_some_and(|(folder, _)| crate::play_update::same_folder(folder, root)) { *target = None; },
+    }
+}
+
+fn take_target(root: &Path) -> Option<String> {
+    let mut target = TARGET.lock().unwrap_or_else(|e| e.into_inner());
+    if !target.as_ref().is_some_and(|(folder, _)| crate::play_update::same_folder(folder, root)) { return None; }
+    target.take().map(|(_, stamp)| stamp)
+}
+
+/// The FFXI versions an Update can install in `root`, newest first: every stamp in the newest
+/// official list an update there saved, or in the installed list before one did.
+pub(crate) fn known_versions(root: &Path) -> Vec<String> {
+    let saved = confined(root, OFFICIAL_LIST).ok().and_then(|path| fs::read(path).ok());
+    let Some(text) = saved.or_else(|| read_installed_list(root).ok().flatten()) else { return Vec::new() };
+    let Ok(manifest) = parse_list(Product::Ffxi, &text) else { return Vec::new() };
+    let mut stamps: Vec<String> = manifest.files.iter().flat_map(|history| &history.versions)
+        .map(|version| version.stamp.clone()).collect::<HashSet<_>>().into_iter()
+        .filter(|stamp| Product::Ffxi.stamp_order(stamp).is_some()).collect();
+    stamps.sort_by_key(|stamp| std::cmp::Reverse(Product::Ffxi.stamp_order(stamp)));
+    stamps
 }
 
 /// When Crystal last closed a connection to each patch server (`NEXT_CONNECTION_GAP`).
@@ -2372,7 +2492,7 @@ mod tests {
             let history = FileHistory { path: path.clone(), optional: false, versions: vec![manifest::Version {
                 stamp: "30260904_1".into(), sig,
                 direct: format!("30260904_1/Direct/{path}.slc"), direct_len: data.len() as u64 + 1, indirect: None,
-            }] };
+            }], later: Vec::new() };
             let cache = staged.join(format!("{}-{}.bin", hex_md5(path.as_bytes()), hex_md5(format!("{sig:?}").as_bytes())));
             fs::write(&cache, &data).unwrap();
             manifest.files.push(history);
@@ -2756,6 +2876,7 @@ mod tests {
                     direct_len: 9,
                     indirect: None,
                 }],
+                later: Vec::new(),
             }],
         };
         let op = Operation::new();
@@ -2910,7 +3031,7 @@ mod tests {
                 2 => {},
                 _ => fs::write(root.join(&path), b"modified").unwrap(),
             }
-            m.files.push(FileHistory { path, optional: false, versions: vec![old, current] });
+            m.files.push(FileHistory { path, optional: false, versions: vec![old, current], later: Vec::new() });
         }
         // Installed 30260904_1: the modifications are of files this update doesn't change.
         let installed = Some("30260904_1");
@@ -2971,7 +3092,7 @@ mod tests {
         let manifest = Manifest { files: vec![FileHistory { path: "FFXiMain.dll".into(), optional: false,
             versions: vec![manifest::Version { stamp: "30260904_1".into(), sig: FileSig::of(b"new official DLL"),
                 direct: "30260904_1/Direct/FFXiMain.dll.slc".into(), direct_len: 100,
-                indirect: Some(manifest::Delta { path: "30260904_1/Indirect/FFXiMain.dll.olc".into(), len: 1 }) }] }] };
+                indirect: Some(manifest::Delta { path: "30260904_1/Indirect/FFXiMain.dll.olc".into(), len: 1 }) }], later: Vec::new() }] };
         for mode in [Mode::Check, Mode::Update, Mode::Repair] {
             let (report, planned) = plan_from_signatures(Product::Ffxi, &manifest, mode, &Operation::new(), vec![Some(stock)], &|_| false, true).unwrap();
             assert_eq!((report.outdated, report.modified), (1, 0));
@@ -3006,7 +3127,7 @@ mod tests {
             manifest::Version { stamp: "30260904_1".into(), sig: FileSig::of(b"old"),
                 direct: format!("30260904_1/Direct/{path}.slc"), direct_len: 4, indirect: None },
             manifest::Version { stamp: stamp.into(), sig: FileSig::of(&official(path)),
-                direct: format!("{stamp}/Direct/{path}.slc"), direct_len: 30, indirect: None }] };
+                direct: format!("{stamp}/Direct/{path}.slc"), direct_len: 30, indirect: None }], later: Vec::new() };
         // untouched.DAT last changed before the installed version; texture.DAT changes now.
         let m = Manifest { files: vec![history("untouched.DAT", "30260904_1"), history("ROM/1/texture.DAT", "30261006_0"),
             history("old.DAT", "30261006_0")] };
@@ -3162,7 +3283,7 @@ mod tests {
         fs::write(root.join("viewer/com/app.dll"), b"installer build").unwrap();
         let m = Manifest { files: vec![FileHistory { path: "viewer/com/app.dll".into(), optional: false, versions: vec![manifest::Version {
             stamp: "20261001_0".into(), sig: FileSig::of(b"official build"), direct: "20261001_0/Direct/app.dll.slc".into(),
-            direct_len: 20, indirect: None }] }] };
+            direct_len: 20, indirect: None }], later: Vec::new() }] };
         let op = Operation::new();
         let (report, plan) = scan_with_workers_for(Product::Viewer, &root, &m, Mode::Repair, &op, 1, None).unwrap();
         assert_eq!((report.modified, report.kept, plan.len(), plan[0].keep), (1, 0, 1, false));
@@ -3190,7 +3311,7 @@ mod tests {
         let official = pe_file(0x0102, b"signed official body");
         let m = Manifest { files: vec![FileHistory { path: "pol.exe".into(), optional: false, versions: vec![manifest::Version {
             stamp: "20261022_0".into(), sig: FileSig::of(&official), direct: "20261022_0/Direct/pol.exe.slc".into(),
-            direct_len: official.len() as u64, indirect: None }] }] };
+            direct_len: official.len() as u64, indirect: None }], later: Vec::new() }] };
         let op = Operation::new();
         let scan = |mode| scan_with_workers_for(Product::Viewer, &root, &m, mode, &op, 1, Some("20261022_0")).unwrap();
         // Official bytes, and the same bytes with only IMAGE_FILE_LARGE_ADDRESS_AWARE set: current.
@@ -3223,7 +3344,7 @@ mod tests {
         let root = fixture("failed-commit");
         let file = |path: &str| FileHistory { path: path.into(), optional: false, versions: vec![manifest::Version {
             stamp: "30261006_0".into(), sig: FileSig::of(format!("official {path}").as_bytes()),
-            direct: format!("30261006_0/Direct/{path}.slc"), direct_len: 9, indirect: None }] };
+            direct: format!("30261006_0/Direct/{path}.slc"), direct_len: 9, indirect: None }], later: Vec::new() };
         let m = Manifest { files: vec![file("a.DAT"), file("b.DAT")] };
         let planned: Vec<Planned> = (0..2).map(|index| Planned { index, action: Action::Direct, original: None, keep: false }).collect();
         let prepared = |planned: Vec<Planned>| {
@@ -3275,7 +3396,7 @@ mod tests {
         for index in 0..64 {
             m.files.push(FileHistory { optional: false, path: if index == 5 { "bad.DAT".into() } else { format!("missing{index}.DAT") },
                 versions: vec![manifest::Version { stamp: "30260904_1".into(), sig: FileSig::of(b"official"),
-                    direct: "30260904_1/Direct/f.DAT.slc".into(), direct_len: 20, indirect: None }] });
+                    direct: "30260904_1/Direct/f.DAT.slc".into(), direct_len: 20, indirect: None }], later: Vec::new() });
         }
         for workers in [4, 12] {
             let op = Operation::new();
@@ -3329,5 +3450,28 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(root.join(backup)).unwrap(), corrupt);
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// A mirror's whole files take their real lengths in the total once, up front, and a file it
+/// doesn't send gets PlayOnline's payload size back: the total never grows while bytes arrive.
+#[cfg(test)]
+mod mirror_progress_tests {
+    use super::*;
+
+    #[test]
+    fn the_download_total_moves_once_for_a_mirror_and_back_for_what_it_lacks() {
+        let downloads = Downloads::new(Operation::new(), vec![10, 20, 30]);
+        let total = |d: &Downloads| d.state.lock().unwrap().total;
+        assert_eq!(total(&downloads), 60);
+        downloads.resize_all(&[(0, 100), (1, 200)], String::new());
+        assert_eq!(total(&downloads), 330);
+        assert_eq!(downloads.size_of(1), 200);
+        // Bytes arriving leave the total alone.
+        downloads.file(0).advance(40, String::new(), false);
+        assert_eq!(total(&downloads), 330);
+        // The mirror lacks file 1: PlayOnline's 20 again.
+        downloads.file(1).fallback(20, String::new());
+        assert_eq!(total(&downloads), 150);
     }
 }
