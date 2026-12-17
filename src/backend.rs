@@ -1056,9 +1056,15 @@ mod tests {
         assert_eq!(value.effective_launch_with(LaunchWith::Windower), LaunchWith::Windower);
         value.launch_with = Some(LaunchWith::Ashita);
         assert_eq!(value.effective_launch_with(LaunchWith::Windower), LaunchWith::Ashita);
-        // Private servers always use the native client.
+        // Private servers: xiloader on its own unless the account picks Windower or Ashita to
+        // run it; the retail default doesn't carry over.
         let mut private = account();
+        assert_eq!(private.effective_launch_with(LaunchWith::Windower), LaunchWith::Native);
         private.launch_with = Some(LaunchWith::Ashita);
+        assert_eq!(private.effective_launch_with(LaunchWith::Windower), LaunchWith::Ashita);
+        private.launch_with = Some(LaunchWith::Windower);
+        assert_eq!(private.effective_launch_with(LaunchWith::Ashita), LaunchWith::Windower);
+        private.launch_with = Some(LaunchWith::Native);
         assert_eq!(private.effective_launch_with(LaunchWith::Windower), LaunchWith::Native);
     }
     #[test]

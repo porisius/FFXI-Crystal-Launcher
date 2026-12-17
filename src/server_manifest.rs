@@ -44,6 +44,17 @@ pub(crate) struct Manifest {
     pub motd: String,
     #[serde(default)]
     pub server_fingerprint: Option<String>,
+    #[serde(default)]
+    pub client_mirror: Option<ClientMirror>,
+}
+
+/// The server's copy of FFXI's files (`tools/launcher` in the server: "Client file mirror"),
+/// named by their official signatures. The updater fetches what an update needs from here first
+/// and checks each file against PlayOnline's own list (`updater::mirror`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ClientMirror {
+    pub objects_url: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -85,15 +96,7 @@ pub(crate) fn client_verdict(installed: &str, client: &ClientInfo, host: &str) -
     if required.is_empty() || installed.is_empty() || client.ver_lock == 0 {
         return ClientVerdict::Fine;
     }
-    // LandSandBoat compares the first 6 characters (year and month of the patch)
-    let key = |version: &str| -> String {
-        if client.comparison_mode.eq_ignore_ascii_case("exact") {
-            version.to_owned()
-        } else {
-            version.chars().take(6).collect()
-        }
-    };
-    let (have, want) = (key(installed), key(required));
+    let (have, want) = (version_key(client, installed), version_key(client, required));
     if have == want {
         return ClientVerdict::Fine;
     }
@@ -110,6 +113,16 @@ pub(crate) fn client_verdict(installed: &str, client: &ClientInfo, host: &str) -
     ClientVerdict::Note(format!(
         "Your FFXI client ({installed}) is newer than {host} expects ({required}). It's allowed in, but if something misbehaves the server may not support this patch yet."
     ))
+}
+
+/// What of a version the server compares: LandSandBoat's "lsb-month" the first 6 characters
+/// (year and month of the patch), "exact" all of it.
+fn version_key(client: &ClientInfo, version: &str) -> String {
+    if client.comparison_mode.eq_ignore_ascii_case("exact") {
+        version.to_owned()
+    } else {
+        version.chars().take(6).collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
@@ -502,6 +515,63 @@ pub(crate) fn update_hold(config: &Config, server: &str) -> Option<String> {
     })
 }
 
+/// The client version `server` requires before an account may play there, when the FFXI
+/// installation's `installed` version is older and the server has approved its players
+/// updating (its last manifest read). `None`: play on what is installed.
+pub(crate) fn update_before_play(config: &Config, server: &str, installed: &str) -> Option<String> {
+    let url = manifest_url(server)?;
+    let bytes = fs::read(server_directory(config, url.host_str()?).join(MANIFEST_NAME)).ok()?;
+    let client = parse(&bytes).ok()?.client?;
+    behind(&client, installed).then_some(client.required_version)
+}
+
+/// Whether `installed` is older than the version `client` requires (`client_verdict` would
+/// refuse it) and updating is allowed: the server has approved the new client. A version newer
+/// than an exact requirement is no reason to update: that wouldn't help.
+fn behind(client: &ClientInfo, installed: &str) -> bool {
+    let (required, installed) = (client.required_version.trim(), installed.trim());
+    if client.ver_lock == 0 || !client.update_approved || required.is_empty() || installed.is_empty() {
+        return false;
+    }
+    version_key(client, installed) < version_key(client, required)
+}
+
+/// Reads `server`'s manifest again and keeps it, as `refresh_known` does for every known server:
+/// a private-server Play decides from it whether the game updates first. Failures keep the
+/// last copy.
+pub(crate) async fn refresh_server(experiment: PathBuf, server: String) {
+    let Some(url) = manifest_url(&server) else { return };
+    let Some(host) = url.host_str().map(str::to_ascii_lowercase) else { return };
+    let Ok(client) = client(Duration::from_secs(5)) else { return };
+    if let Ok(bytes) = get_limited(&client, url, MANIFEST_LIMIT).await {
+        if parse(&bytes).is_ok() {
+            let directory = private_servers(&experiment).join(host);
+            let _ = fs::create_dir_all(&directory).and_then(|_| write_replacing(&directory.join(MANIFEST_NAME), &bytes));
+        }
+    }
+}
+
+/// `server`'s client file mirror, from its last manifest read: an HTTPS folder URL ending in `/`.
+pub(crate) fn client_mirror(config: &Config, server: &str) -> Option<reqwest::Url> {
+    let url = manifest_url(server)?;
+    let bytes = fs::read(server_directory(config, url.host_str()?).join(MANIFEST_NAME)).ok()?;
+    mirror_url(&parse(&bytes).ok()?.client_mirror?)
+}
+
+/// A mirror's objects folder, only over HTTPS. Any host will do: every file is checked against
+/// PlayOnline's own signature before it is used.
+fn mirror_url(mirror: &ClientMirror) -> Option<reqwest::Url> {
+    let mut url = reqwest::Url::parse(mirror.objects_url.trim()).ok()?;
+    let plain = url.scheme() == "https" && url.host_str().is_some() && url.username().is_empty()
+        && url.password().is_none() && url.query().is_none() && url.fragment().is_none();
+    if !plain { return None; }
+    if !url.path().ends_with('/') {
+        let path = format!("{}/", url.path());
+        url.set_path(&path);
+    }
+    Some(url)
+}
+
 /// Reads the manifest again for every server Crystal has launched before, so an update hold set
 /// since then is known. Run at startup, off the interface thread; failures keep the last copy.
 pub(crate) async fn refresh_known(experiment: PathBuf) {
@@ -686,6 +756,59 @@ mod tests {
         assert!(update_hold(&config, "ffxi.example.com").is_none());
         fs::write(dir.join(MANIFEST_NAME), br#"{"schemaVersion":1,"client":{"requiredVersion":"30261006_0"}}"#).unwrap();
         assert!(update_hold(&config, "ffxi.example.com").is_none(), "approval defaults to yes");
+        fs::remove_dir_all(&experiment).unwrap();
+    }
+
+    #[test]
+    fn a_play_updates_first_only_when_the_server_requires_a_newer_approved_client() {
+        let client = |required: &str, approved: bool, lock: u8, mode: &str| ClientInfo {
+            required_version: required.into(), update_approved: approved, comparison_mode: mode.into(), ver_lock: lock,
+        };
+        // LandSandBoat's own rule: the year and month (first 6 characters).
+        assert!(behind(&client("30261210_0", true, 2, "lsb-month"), "30261106_1"));
+        assert!(!behind(&client("30261210_0", true, 2, "lsb-month"), "30261201_0"), "same month is enough");
+        assert!(!behind(&client("30261210_0", true, 2, ""), "30261210_0"));
+        assert!(!behind(&client("30261106_0", true, 2, "lsb-month"), "30261210_0"), "newer installed");
+        // Exact: the whole version, and only an older install updates.
+        assert!(behind(&client("30261210_1", true, 1, "exact"), "30261210_0"));
+        assert!(!behind(&client("30261210_0", true, 1, "exact"), "30261210_1"));
+        // No version check, not approved, or nothing known: play on what is installed.
+        assert!(!behind(&client("30261210_0", true, 0, "lsb-month"), "30261106_0"));
+        assert!(!behind(&client("30261210_0", false, 2, "lsb-month"), "30261106_0"));
+        assert!(!behind(&client("", true, 2, "lsb-month"), "30261106_0"));
+        assert!(!behind(&client("30261210_0", true, 2, "lsb-month"), ""));
+
+        let experiment = std::env::temp_dir().join(format!("crystal-play-update-{}", std::process::id()));
+        let config = Config { experiment: experiment.clone(), ..Config::default() };
+        let dir = private_servers(&experiment).join("ffxi.example.com");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(update_before_play(&config, "ffxi.example.com", "30261106_0").is_none(), "no manifest yet");
+        fs::write(dir.join(MANIFEST_NAME), br#"{"schemaVersion":1,"client":{"requiredVersion":"30261210_0","updateApproved":true,"verLock":2}}"#).unwrap();
+        assert_eq!(update_before_play(&config, "FFXI.example.com", "30261106_0").as_deref(), Some("30261210_0"));
+        assert!(update_before_play(&config, "ffxi.example.com", "30261210_0").is_none());
+        fs::remove_dir_all(&experiment).unwrap();
+    }
+
+    #[test]
+    fn the_client_mirror_comes_from_the_cached_manifest_and_only_over_https() {
+        let experiment = std::env::temp_dir().join(format!("crystal-mirror-{}", std::process::id()));
+        let config = Config { experiment: experiment.clone(), ..Config::default() };
+        let dir = private_servers(&experiment).join("ffxi.example.com");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(client_mirror(&config, "ffxi.example.com").is_none(), "no manifest yet");
+
+        fs::write(dir.join(MANIFEST_NAME), br#"{"schemaVersion":1}"#).unwrap();
+        assert!(client_mirror(&config, "ffxi.example.com").is_none(), "no mirror advertised");
+
+        fs::write(dir.join(MANIFEST_NAME), br#"{"schemaVersion":1,"clientMirror":{"objectsUrl":"https://ffxi.example.com/client/objects"}}"#).unwrap();
+        assert_eq!(client_mirror(&config, "FFXI.example.com").unwrap().as_str(), "https://ffxi.example.com/client/objects/");
+        assert!(client_mirror(&config, "192.168.2.10").is_none());
+
+        for refused in ["http://ffxi.example.com/client/objects/", "https://user@ffxi.example.com/o/", "https://ffxi.example.com/o/?x=1", "not a url"] {
+            let json = format!(r#"{{"schemaVersion":1,"clientMirror":{{"objectsUrl":"{refused}"}}}}"#);
+            fs::write(dir.join(MANIFEST_NAME), json).unwrap();
+            assert!(client_mirror(&config, "ffxi.example.com").is_none(), "{refused}");
+        }
         fs::remove_dir_all(&experiment).unwrap();
     }
 

@@ -13,6 +13,11 @@ impl Baseline {
         self.0.get(&path.replace('\\', "/").to_ascii_lowercase())
             .is_some_and(|identity| identity.len == len && identity.md5 == md5)
     }
+    /// The same, from a file signature's length and MD5 word (`FileSig`): no need to read the file.
+    pub(super) fn matches_sig(&self, path: &str, len: u64, md5_word: i32) -> bool {
+        self.0.get(&path.replace('\\', "/").to_ascii_lowercase())
+            .is_some_and(|identity| identity.len == len && i32::from_le_bytes([identity.md5[0], identity.md5[1], identity.md5[2], identity.md5[3]]) == md5_word)
+    }
 }
 
 pub(super) fn load() -> Result<&'static Baseline, String> {

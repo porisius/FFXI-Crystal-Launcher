@@ -219,4 +219,53 @@ export component ServerTab inherits VerticalLayout {
             }
         }
     }
+
+    // The client file mirror: this PC's changed FFXI files, for the household's launchers.
+    if SettingsView.server.has-status: Card {
+        Head { title: "Client file mirror"; sub: "After this PC updates, send the FFXI files that changed. Launchers that play here then update from the server instead of PlayOnline."; }
+        HorizontalLayout {
+            spacing: 10px * root.s;
+            alignment: start;
+            Chip {
+                scale: root.s;
+                text: SettingsView.server.mirror-chip;
+                tone: SettingsView.shade(SettingsView.server.mirror-enabled ? Shade.ok : Shade.warn);
+            }
+            Detail { text: SettingsView.server.game-folder; vertical-alignment: center; }
+        }
+        if !SettingsView.server.mirror-enabled: Detail {
+            text: "Turn it on with launcher.MIRROR_ENABLED on the server, and serve its client/objects folder (tools/launcher/README.md).";
+        }
+        if SettingsView.server.mirror-enabled && !SettingsView.server.mirror-running: HorizontalLayout {
+            spacing: 10px * root.s;
+            alignment: start;
+            Control {
+                scale: root.s;
+                tone: Tone.primary;
+                glyph: Glyph.download;
+                text: "Upload changed files";
+                enabled: root.idle;
+                clicked => { SettingsView.server-mirror(false); }
+            }
+            Control {
+                scale: root.s;
+                text: "Everything updated since install";
+                enabled: root.idle;
+                clicked => { SettingsView.server-mirror(true); }
+            }
+        }
+        if SettingsView.server.mirror-running: VerticalLayout {
+            spacing: 8px * root.s;
+            Bar { girth: 6px * root.s; track: Theme.select; fraction: SettingsView.server.mirror-fraction; }
+            HorizontalLayout {
+                spacing: 10px * root.s;
+                Detail { text: SettingsView.server.mirror-line; color: Theme.accent; horizontal-stretch: 1; vertical-alignment: center; }
+                Control {
+                    scale: root.s;
+                    text: "Stop";
+                    clicked => { SettingsView.server-cancel-mirror(); }
+                }
+            }
+        }
+    }
 }

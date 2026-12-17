@@ -72,6 +72,17 @@ pub(crate) struct Status {
     pub gate: Gate,
     pub xiloader: Loader,
     pub verify: VerifyFiles,
+    /// Absent from servers without the client file mirror.
+    pub mirror: MirrorStatus,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct MirrorStatus {
+    pub enabled: bool,
+    pub url: String,
+    pub objects: u64,
+    pub bytes: u64,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -140,7 +151,9 @@ async fn call(
     body: Option<Vec<u8>>,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    let url = admin_url(&login.host, path)?;
+    let (path, query) = path.split_once('?').map_or((path, None), |(path, query)| (path, Some(query)));
+    let mut url = admin_url(&login.host, path)?;
+    url.set_query(query);
     let client = reqwest::Client::builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
@@ -233,6 +246,39 @@ pub(crate) async fn upload_verify(login: Login, client_version: String, manifest
     call(&login, reqwest::Method::PUT, &format!("verify/{client_version}"), Some(manifest), Duration::from_secs(120))
         .await
         .map(|_| ())
+}
+
+// ---- client file mirror (`updater::mirror`) ----
+
+/// Pieces an upload is sent in: the server takes at most 32 MB per request.
+const MIRROR_PIECE: usize = 32 * 1024 * 1024;
+
+/// Which of `names` the server's mirror doesn't have yet.
+pub(crate) async fn mirror_missing(login: &Login, names: &[String]) -> Result<Vec<String>, String> {
+    #[derive(Deserialize)]
+    struct Missing { missing: Vec<String> }
+    let mut missing = Vec::new();
+    for batch in names.chunks(4096) {
+        let body = serde_json::to_vec(&serde_json::json!({ "objects": batch })).map_err(|e| e.to_string())?;
+        let reply = call(login, reqwest::Method::POST, "mirror/missing", Some(body), Duration::from_secs(60)).await?;
+        let parsed: Missing = serde_json::from_slice(&reply).map_err(|e| format!("The server's answer could not be read: {e}."))?;
+        missing.extend(parsed.missing);
+    }
+    Ok(missing)
+}
+
+/// Sends one file to the mirror as `name`, piece by piece from the start; `sent` gets each
+/// piece's length. The server checks the whole file against its name before keeping it.
+pub(crate) async fn mirror_upload(login: &Login, name: &str, data: &[u8], mut sent: impl FnMut(u64)) -> Result<(), String> {
+    if data.is_empty() {
+        return call(login, reqwest::Method::PUT, &format!("mirror/objects/{name}?offset=0"), Some(Vec::new()), Duration::from_secs(60)).await.map(|_| ());
+    }
+    for (index, piece) in data.chunks(MIRROR_PIECE).enumerate() {
+        let offset = index * MIRROR_PIECE;
+        call(login, reqwest::Method::PUT, &format!("mirror/objects/{name}?offset={offset}"), Some(piece.to_vec()), Duration::from_secs(300)).await?;
+        sent(piece.len() as u64);
+    }
+    Ok(())
 }
 
 // ---- verification manifest ----

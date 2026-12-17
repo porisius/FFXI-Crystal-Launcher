@@ -221,6 +221,9 @@ pub(super) fn wire(ui: &MainWindow) {
     view.on_server_rollback(move || server(Server::Xiloader("rollback", None)));
     view.on_server_verify(move || server(Server::GenerateVerify));
     view.on_server_cancel_verify(move || server(Server::CancelVerify));
+    view.on_server_mirror(move |everything| server(Server::UploadMirror(
+        if everything { crate::updater::mirror::UploadScope::SinceInstall } else { crate::updater::mirror::UploadScope::Newest })));
+    view.on_server_cancel_mirror(move || server(Server::CancelMirror));
 
     // ---- System ----
     view.on_update_action(|| act(|s| s.update_action.map(|action| Message::SelfUpdate(action.msg()))));
@@ -628,6 +631,11 @@ fn server(view: &SettingsView, app: &App, state: &mut State) {
         verify_line: front.verify_line.into(),
         verify_fraction: front.verify_fraction,
         verify_action: front.verify_action.into(),
+        mirror_enabled: front.mirror_enabled,
+        mirror_chip: front.mirror_chip.into(),
+        mirror_running: front.mirror_running,
+        mirror_line: front.mirror_line.into(),
+        mirror_fraction: front.mirror_fraction,
     });
     if state.staged_values != front.staged {
         strings_model(&state.server_staged, front.staged.iter().cloned());

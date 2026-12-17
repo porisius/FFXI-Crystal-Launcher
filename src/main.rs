@@ -130,7 +130,7 @@ pub(crate) enum Page {
     Settings,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MaintenanceKind {
     Check,
     Update,
@@ -798,6 +798,9 @@ pub(crate) enum Message {
     Picked(PickTarget, Option<PathBuf>),
     StartMaintenance(MaintenanceKind),
     MaintenanceFinished(MaintenanceKind, Result<String, String>, Option<patch::PatchReport>),
+    /// A private-server Play's server manifest was read again (`start_private`): it starts, or
+    /// updates the game first.
+    PrivatePlayChecked(String, Instant),
     CancelMaintenance,
     /// Show or hide Downloads → Troubleshooting (Check files, Repair files).
     ToggleTroubleshooting,
@@ -987,6 +990,15 @@ pub(crate) struct App {
     /// succeeds (proposal 09).
     refused_plays: Vec<RefusedSignIn>,
     reissue_after_update: Vec<RefusedSignIn>,
+    /// Private-server Plays whose server requires a newer client: they start after the Update
+    /// of `private_update_folder` succeeds (`private_play_checked`).
+    private_after_update: Vec<(String, Instant)>,
+    /// The game folder an Update runs in for those Plays, whatever Downloads shows.
+    private_update_folder: Option<PathBuf>,
+    /// Private-server Plays reading their server's manifest again.
+    private_checks: BTreeSet<String>,
+    /// Work a private-server Play started outside a returned Effect.
+    private_tasks: Vec<Effect<Message>>,
     /// The official PlayOnline version the last sign-in's W2U named, and when its refusal
     /// reached the window: the update that follows it sends no version request of its own.
     viewer_asked: Option<(String, Instant)>,
@@ -1149,6 +1161,10 @@ impl App {
             official: official_versions::Store::default(),
             refused_plays: Vec::new(),
             reissue_after_update: Vec::new(),
+            private_after_update: Vec::new(),
+            private_update_folder: None,
+            private_checks: BTreeSet::new(),
+            private_tasks: Vec::new(),
             viewer_asked: None,
             viewer_tended: None,
             viewer_target: None,
@@ -1382,7 +1398,8 @@ impl App {
     fn update_scope(&self) -> (bool, bool) {
         let viewer = self.viewer.as_ref().is_some_and(viewer::Status::requires_update);
         let game = self.patch.as_ref().is_some_and(|report| report.state == patch::PatchState::Required);
-        (viewer, game || !viewer)
+        // A private-server Play's update is the game's, whatever the last version check said.
+        (viewer, game || !viewer || self.private_update_folder.is_some())
     }
 
     /// The Play gate's verdict and the note that explains it: the official status (Round 4),
@@ -1597,6 +1614,12 @@ impl App {
                 viewer_only = true;
                 held = Some(hold);
             }
+        }
+        // FFXI's files come from a private server's mirror first, when one whose accounts play
+        // from this folder publishes one (`updater::mirror`).
+        if matches!(kind, MaintenanceKind::Update | MaintenanceKind::Repair) && !viewer_only {
+            let target = self.update_account_folder(kind).unwrap_or_else(|| PathBuf::from(&self.settings.install_path));
+            updater::mirror::set(self.client_mirror(&target));
         }
         let game_operation = matches!(
             kind,
@@ -2303,9 +2326,23 @@ impl App {
             .find_map(|row| server_manifest::update_hold(&self.config, &row.account.server))
     }
 
+    /// The client file mirror of a private server whose accounts play from the FFXI folder
+    /// `target` (`updater::mirror`), from its last manifest read.
+    fn client_mirror(&self, target: &Path) -> Option<reqwest::Url> {
+        if self.preview { return None; }
+        self.accounts
+            .iter()
+            .filter(|row| row.account.mode == AccountMode::Private)
+            .filter(|row| play_update::same_folder(&self.settings.config_for(&self.config, &row.account).game_directory(), target))
+            .find_map(|row| server_manifest::client_mirror(&self.config, &row.account.server))
+    }
+
     /// The game folder an operation of `kind` changes when it is not the Settings one: an
     /// Update the W20 of an account with its own folder asked for updates that folder.
     fn update_account_folder(&self, kind: MaintenanceKind) -> Option<PathBuf> {
+        if kind == MaintenanceKind::Update {
+            if let Some(folder) = &self.private_update_folder { return Some(folder.clone()); }
+        }
         self.patch_folder.clone().filter(|_| kind == MaintenanceKind::Update && self.update_scope().1)
     }
 
@@ -2376,6 +2413,7 @@ impl App {
             }
             return false;
         }
+        updater::mirror::set(self.client_mirror(&folder));
         let Some(official) = patch::in_session_update(&folder, report) else {
             // A batch account whose own folder is current was refused for another's update.
             let current = !probe && batch && report.state == patch::PatchState::Required && !row.is_playing()
@@ -3449,9 +3487,74 @@ impl App {
         for key in private { self.start_private(&key, clicked); }
     }
 
+    /// A private-server Play. Its server's manifest is read again first, so a client version the
+    /// server now requires is installed before the game starts (`private_play_checked`).
+    fn start_private(&mut self, key: &str, clicked: Instant) {
+        // Unit tests and the preview decide on the manifest already saved.
+        if cfg!(test) || self.preview { return self.private_play_checked(key, clicked, true); }
+        let Some(row) = self.accounts.iter_mut().find(|row| row.key == key && row.can_play() && !row.busy && row.pid.is_none()) else { return };
+        if !self.private_checks.insert(key.to_owned()) { return; }
+        row.status = format!("Checking {} before starting…", row.account.server);
+        row.problem = false;
+        let (experiment, server, key) = (self.config.experiment.clone(), row.account.server.clone(), key.to_owned());
+        self.private_tasks.push(Effect::perform(server_manifest::refresh_server(experiment, server),
+            move |()| Message::PrivatePlayChecked(key, clicked)));
+    }
+
+    /// A private-server Play, its server's manifest current: when the server requires a newer
+    /// client than the account's game folder has, and has approved updating to it, that folder
+    /// is updated first (FFXI's files from the server's mirror when it has one, the rest from
+    /// PlayOnline) and the game starts after it. Otherwise it starts now. `may_update`: false
+    /// after that update, so a folder that still isn't what the server needs says so instead
+    /// of updating again.
+    fn private_play_checked(&mut self, key: &str, clicked: Instant, may_update: bool) {
+        let Some(row) = self.accounts.iter().find(|row| row.key == key && row.can_play() && !row.busy && row.pid.is_none()) else { return };
+        let server = row.account.server.clone();
+        let required = self.play_folder(row).and_then(|folder| {
+            let installed = patch::installed_for_request(&folder);
+            server_manifest::update_before_play(&self.config, &server, &installed).map(|required| (folder, installed, required))
+        });
+        let Some((folder, installed, required)) = required else { return self.launch_private(key, clicked) };
+        let refuse = |app: &mut Self, status: String| {
+            if let Some(row) = app.accounts.iter_mut().find(|row| row.key == key) {
+                row.status = status;
+                row.problem = true;
+            }
+        };
+        if !may_update {
+            return refuse(self, format!("FINAL FANTASY XI is still {installed} after updating; {server} needs {required}. The newest official client may not be out yet."));
+        }
+        let updating = format!("Updating FINAL FANTASY XI to what {server} needs ({required})…");
+        // Another private Play already started this folder's update: this one joins it.
+        let joining = self.maintenance == Some(MaintenanceKind::Update)
+            && self.private_update_folder.as_ref().is_some_and(|other| play_update::same_folder(other, &folder));
+        if !joining {
+            if self.maintenance.is_some() || !self.play_updates.jobs.is_empty() {
+                return refuse(self, format!("{server} needs FINAL FANTASY XI {required} (this PC has {installed}). Press Play again when the current file operation finishes."));
+            }
+            self.private_update_folder = Some(folder);
+            let effect = self.start_maintenance(MaintenanceKind::Update);
+            if self.maintenance != Some(MaintenanceKind::Update) {
+                // Refused (a game is open, a hold, …): the status says why.
+                self.private_update_folder = None;
+                let why = self.status.clone();
+                return refuse(self, format!("{server} needs FINAL FANTASY XI {required}, but this PC couldn't update: {why}"));
+            }
+            self.private_tasks.push(effect);
+            self.status = updating.clone();
+        }
+        if !self.private_after_update.iter().any(|(queued, _)| queued == key) {
+            self.private_after_update.push((key.to_owned(), clicked));
+        }
+        if let Some(row) = self.accounts.iter_mut().find(|row| row.key == key) {
+            row.status = updating;
+            row.problem = false;
+        }
+    }
+
     /// Start a private-server account's game: xiloader on its own, or through the account's
     /// Windower or Ashita, in the account's own session worker (`session_worker::launch_private`).
-    fn start_private(&mut self, key: &str, clicked: Instant) {
+    fn launch_private(&mut self, key: &str, clicked: Instant) {
         #[cfg(test)]
         if let Some(launches) = &mut self.launches {
             launches.push((vec![key.to_owned()], false, clicked, None));
@@ -4926,9 +5029,10 @@ impl App {
     /// finishing, focus, input, the tray) arrives as a message, so it needs no polling.
     fn update(&mut self, message: Message) -> Effect<Message> {
         let effect = self.handle(message);
-        if self.preview { return effect; }
+        let private = Effect::batch(std::mem::take(&mut self.private_tasks));
+        if self.preview { return Effect::batch([effect, private]); }
         let auto = self.auto_restart_step(Instant::now());
-        Effect::batch([effect, auto])
+        Effect::batch([effect, private, auto])
     }
 
     /// A game runs or is starting on some account: in a new session, or relaunched inside one
@@ -5899,6 +6003,10 @@ impl App {
                     }
                 }
             }
+            Message::PrivatePlayChecked(key, clicked) => {
+                self.private_checks.remove(&key);
+                self.private_play_checked(&key, clicked, true);
+            }
             Message::MaintenanceFinished(kind, result, shown) => {
                 if self.maintenance == Some(kind) {
                     let setup_finished = kind == MaintenanceKind::Setup && result.is_ok();
@@ -5918,6 +6026,10 @@ impl App {
                     let reissue = if kind == MaintenanceKind::Update { std::mem::take(&mut self.reissue_after_update) } else { Vec::new() };
                     let updated = result.is_ok();
                     let failure = result.as_ref().err().cloned();
+                    // The private-server Plays this Update was for start now, or say why not.
+                    let private = if kind == MaintenanceKind::Update { std::mem::take(&mut self.private_after_update) } else { Vec::new() };
+                    let private_failure = failure.clone().unwrap_or_default();
+                    if kind == MaintenanceKind::Update { self.private_update_folder = None; }
                     self.maintenance_result =
                         result.unwrap_or_else(|error| tf("Operation stopped: {error}", &[("error", &error)]));
                     self.status = self.maintenance_result.clone();
@@ -5957,6 +6069,15 @@ impl App {
                                 row.status = shown.clone();
                                 row.problem = !cancelled;
                             }
+                        }
+                    }
+                    for (key, clicked) in private {
+                        if updated {
+                            self.private_play_checked(&key, clicked, false);
+                        } else if let Some(row) = self.accounts.iter_mut().find(|row| row.key == key) {
+                            row.status = if self.maintenance_cancelled { t("Update paused. Press Play to continue.").to_owned() }
+                                else { format!("FINAL FANTASY XI could not be updated: {private_failure}") };
+                            row.problem = !self.maintenance_cancelled;
                         }
                     }
                     if refresh { return self.refresh(); }

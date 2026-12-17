@@ -184,6 +184,11 @@ export struct ServerState {
     verify-line: string,
     verify-fraction: float,
     verify-action: string,
+    mirror-enabled: bool,
+    mirror-chip: string,
+    mirror-running: bool,
+    mirror-line: string,
+    mirror-fraction: float,
 }
 
 /// One launch tool's folder or file (launch_tools::tool_row).
@@ -462,6 +467,10 @@ export global SettingsView {
     callback server-rollback();
     callback server-verify();
     callback server-cancel-verify();
+    /// Upload changed FFXI files to the server's mirror: false the newest version's, true every
+    /// file the installer doesn't provide.
+    callback server-mirror(bool);
+    callback server-cancel-mirror();
 
     // ---- System ----
     in property <string> version;

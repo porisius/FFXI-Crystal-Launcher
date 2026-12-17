@@ -6,10 +6,12 @@
 
 use crate::effect::Effect;
 use crate::server_admin::{self, GateChange, Login, Status};
+use crate::updater::mirror::{self, UploadScope};
 use crate::{App, Message};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zeroize::Zeroize;
 
@@ -19,6 +21,30 @@ pub(crate) struct Hashing {
     pub done: AtomicU64,
     pub total: AtomicU64,
     pub cancelled: AtomicBool,
+}
+
+/// An upload to the client file mirror, read by the page as it draws.
+#[derive(Debug, Default)]
+pub(crate) struct Uploading {
+    /// What it is doing before the uploads start.
+    pub phase: Mutex<String>,
+    pub files_done: AtomicU64,
+    pub files_total: AtomicU64,
+    pub bytes_done: AtomicU64,
+    pub bytes_total: AtomicU64,
+    pub cancelled: AtomicBool,
+}
+
+impl Uploading {
+    fn phase(&self, text: &str) {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = text.to_owned();
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum MirrorJob {
+    Idle,
+    Running { id: u64, progress: Arc<Uploading> },
 }
 
 #[derive(Clone, Debug)]
@@ -39,6 +65,7 @@ pub(crate) struct State {
     pub notice: Option<String>,
     pub motd: String,
     pub verify: VerifyJob,
+    pub mirror: MirrorJob,
     next_id: u64,
     /// The saved login was read (once, when the tab first shows).
     loaded: bool,
@@ -56,6 +83,7 @@ impl Default for State {
             notice: None,
             motd: String::new(),
             verify: VerifyJob::Idle,
+            mirror: MirrorJob::Idle,
             next_id: 1,
             loaded: false,
         }
@@ -71,7 +99,7 @@ impl Drop for State {
 impl State {
     /// Work is in flight (the window polls fast while it is).
     pub(crate) fn busy(&self) -> bool {
-        self.loading || !matches!(self.verify, VerifyJob::Idle)
+        self.loading || !matches!(self.verify, VerifyJob::Idle) || !matches!(self.mirror, MirrorJob::Idle)
     }
 }
 
@@ -97,6 +125,10 @@ pub(crate) enum Msg {
     CancelVerify,
     VerifyBuilt(u64, Result<(String, Vec<u8>), String>),
     VerifyUploaded(Result<String, String>),
+    /// Upload this PC's changed FFXI files to the server's client file mirror.
+    UploadMirror(UploadScope),
+    CancelMirror,
+    MirrorDone(u64, Result<String, String>),
 }
 
 fn sa(msg: Msg) -> Message {
@@ -190,6 +222,9 @@ pub(crate) fn update(app: &mut App, msg: Msg) -> Effect<Message> {
         Msg::Forget => {
             server_admin::forget_login(&app.config);
             if let VerifyJob::Hashing { progress, .. } = &app.server_admin.verify {
+                progress.cancelled.store(true, Ordering::Relaxed);
+            }
+            if let MirrorJob::Running { progress, .. } = &app.server_admin.mirror {
                 progress.cancelled.store(true, Ordering::Relaxed);
             }
             let mut fresh = State::default();
@@ -335,8 +370,108 @@ pub(crate) fn update(app: &mut App, msg: Msg) -> Effect<Message> {
                 Err(error) => state.error = Some(error),
             }
         }
+        Msg::UploadMirror(scope) => {
+            let game = game_folder(app);
+            let state = &mut app.server_admin;
+            let Some(login) = state.login.clone() else { return Effect::none() };
+            if !matches!(state.mirror, MirrorJob::Idle) { return Effect::none(); }
+            if !state.status.as_ref().is_some_and(|status| status.mirror.enabled) {
+                state.error = Some("The server's mirror is off: set launcher.MIRROR_ENABLED = true and reload_settings (tools/launcher/README.md).".into());
+                return Effect::none();
+            }
+            state.error = None;
+            state.notice = None;
+            let id = state.next_id;
+            state.next_id += 1;
+            let progress = Arc::new(Uploading::default());
+            state.mirror = MirrorJob::Running { id, progress: progress.clone() };
+            return Effect::perform(upload_mirror(login, game, scope, progress), move |result| sa(Msg::MirrorDone(id, result)));
+        }
+        Msg::CancelMirror => {
+            if let MirrorJob::Running { progress, .. } = &app.server_admin.mirror {
+                progress.cancelled.store(true, Ordering::Relaxed);
+            }
+        }
+        Msg::MirrorDone(id, result) => {
+            let state = &mut app.server_admin;
+            if !matches!(state.mirror, MirrorJob::Running { id: running, .. } if running == id) {
+                return Effect::none();
+            }
+            state.mirror = MirrorJob::Idle;
+            match result {
+                Ok(summary) => state.notice = Some(summary),
+                Err(error) => state.error = Some(error),
+            }
+            // The mirror's file count changes.
+            if let Some(login) = state.login.clone().filter(|_| !state.loading) {
+                state.loading = true;
+                return fetch(&login);
+            }
+        }
     }
     Effect::none()
+}
+
+/// "1.2 GB", "340 MB", "12 KB".
+pub(crate) fn size(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let bytes_f = bytes as f64;
+    if bytes_f >= 1024.0 * MB { format!("{:.1} GB", bytes_f / (1024.0 * MB)) }
+    else if bytes_f >= MB { format!("{:.0} MB", bytes_f / MB) }
+    else { format!("{} KB", bytes.div_ceil(1024)) }
+}
+
+/// Uploads the files `scope` covers that the server's mirror doesn't have yet. Only files whose
+/// bytes are the official version are sent; others are listed in the summary.
+async fn upload_mirror(login: Login, game: PathBuf, scope: UploadScope, progress: Arc<Uploading>) -> Result<String, String> {
+    progress.phase("Reading this PC's installed file list…");
+    let plan_game = game.clone();
+    let (version, files) = tokio::task::spawn_blocking(move || mirror::upload_plan(&plan_game, scope))
+        .await
+        .map_err(|_| "Reading the installed file list stopped unexpectedly.".to_owned())??;
+    if files.is_empty() {
+        return Ok(format!("Nothing to upload: no files in {version}'s list are new for this choice."));
+    }
+    progress.phase("Asking the server which files it already has…");
+    let mut seen = HashSet::new();
+    let names: Vec<String> = files.iter().filter(|file| seen.insert(file.name.clone())).map(|file| file.name.clone()).collect();
+    let missing: HashSet<String> = server_admin::mirror_missing(&login, &names).await?.into_iter().collect();
+    let mut queued = HashSet::new();
+    let todo: Vec<_> = files.into_iter().filter(|file| missing.contains(&file.name) && queued.insert(file.name.clone())).collect();
+    let already = names.len() - todo.len();
+    progress.files_total.store(todo.len() as u64, Ordering::Relaxed);
+    progress.bytes_total.store(todo.iter().map(|file| file.len).sum(), Ordering::Relaxed);
+    progress.phase("");
+
+    let (mut uploaded, mut bytes, mut skipped) = (0u64, 0u64, Vec::new());
+    for file in todo {
+        if progress.cancelled.load(Ordering::Relaxed) {
+            return Err(format!("Stopped after {uploaded} files ({}). Upload again to send the rest.", size(bytes)));
+        }
+        let (read_game, read_file) = (game.clone(), file.clone());
+        let data = tokio::task::spawn_blocking(move || mirror::read_upload(&read_game, &read_file))
+            .await
+            .map_err(|_| "Reading a game file stopped unexpectedly.".to_owned())?;
+        match data {
+            Ok(data) => {
+                server_admin::mirror_upload(&login, &file.name, &data, |sent| {
+                    progress.bytes_done.fetch_add(sent, Ordering::Relaxed);
+                }).await.map_err(|error| format!("{}: {error}", file.path))?;
+                uploaded += 1;
+                bytes += file.len;
+            }
+            Err(error) => {
+                progress.bytes_done.fetch_add(file.len, Ordering::Relaxed);
+                skipped.push(error);
+            }
+        }
+        progress.files_done.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut summary = format!("Uploaded {uploaded} files ({}) from {version}; {already} were already on the server.", size(bytes));
+    if let Some(first) = skipped.first() {
+        summary.push_str(&format!(" Skipped {}: {first}{}.", skipped.len(), if skipped.len() > 1 { ", …" } else { "" }));
+    }
+    Ok(summary)
 }
 
 /// The first 12 characters of a hash, for display.
@@ -374,6 +509,11 @@ pub(crate) struct Front {
     pub verify_line: String,
     pub verify_fraction: f32,
     pub verify_action: String,
+    pub mirror_enabled: bool,
+    pub mirror_chip: String,
+    pub mirror_running: bool,
+    pub mirror_line: String,
+    pub mirror_fraction: f32,
 }
 
 pub(crate) fn front(app: &App) -> Front {
@@ -404,6 +544,20 @@ pub(crate) fn front(app: &App) -> Front {
             front.verify_line = format!("Uploading {version}…");
         }
     }
+    if let MirrorJob::Running { progress, .. } = &state.mirror {
+        front.mirror_running = true;
+        let phase = progress.phase.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (done, total) = (progress.bytes_done.load(Ordering::Relaxed), progress.bytes_total.load(Ordering::Relaxed));
+        front.mirror_fraction = if total == 0 { 0.0 } else { (done as f64 / total as f64).min(1.0) as f32 };
+        front.mirror_line = if progress.cancelled.load(Ordering::Relaxed) {
+            "Stopping after this file…".into()
+        } else if !phase.is_empty() {
+            phase
+        } else {
+            format!("Uploading {} of {} files · {} of {}", progress.files_done.load(Ordering::Relaxed).min(progress.files_total.load(Ordering::Relaxed)),
+                progress.files_total.load(Ordering::Relaxed), size(done), size(total))
+        };
+    }
     let Some(status) = &state.status else { return front };
     front.has_status = true;
     front.online = format!("{} online", status.players_online);
@@ -433,6 +587,12 @@ pub(crate) fn front(app: &App) -> Front {
     front.verify_present = status.verify.current_present;
     front.verify_chip = format!("{} {}", status.client_version, if front.verify_present { "ready" } else { "missing" });
     front.verify_action = if front.verify_present { "Build and upload again" } else { "Build and upload" }.into();
+    front.mirror_enabled = status.mirror.enabled;
+    front.mirror_chip = if status.mirror.enabled {
+        format!("{} files · {}", status.mirror.objects, size(status.mirror.bytes))
+    } else {
+        "Off on the server".into()
+    };
     front
 }
 
@@ -520,6 +680,55 @@ mod tests {
         let _ = update(&mut app, Msg::GenerateVerify);
         assert!(matches!(app.server_admin.verify, VerifyJob::Idle));
         assert!(app.server_admin.error.as_deref().unwrap().contains("Could not tell"), "{:?}", app.server_admin.error);
+    }
+
+    #[test]
+    fn sizes_read_naturally() {
+        assert_eq!(size(0), "0 KB");
+        assert_eq!(size(1500), "2 KB");
+        assert_eq!(size(340 * 1024 * 1024), "340 MB");
+        assert_eq!(size(3 * 1024 * 1024 * 1024 + 300 * 1024 * 1024), "3.3 GB");
+    }
+
+    #[test]
+    fn the_mirror_card_follows_the_server_and_refuses_while_it_is_off() {
+        let mut app = connected();
+        let _ = update(&mut app, Msg::Loaded(Ok(status())));
+        assert_eq!(front(&app).mirror_chip, "Off on the server", "older servers send no mirror block");
+        let _ = update(&mut app, Msg::UploadMirror(UploadScope::Newest));
+        assert!(matches!(app.server_admin.mirror, MirrorJob::Idle));
+        assert!(app.server_admin.error.as_deref().unwrap().contains("MIRROR_ENABLED"));
+
+        let mut on = status();
+        on.mirror = server_admin::MirrorStatus { enabled: true, url: "https://ffxi.example.test/client/objects/".into(), objects: 12, bytes: 5 * 1024 * 1024 };
+        let _ = update(&mut app, Msg::Loaded(Ok(on)));
+        let view = front(&app);
+        assert!(view.mirror_enabled && !view.mirror_running);
+        assert_eq!(view.mirror_chip, "12 files · 5 MB");
+    }
+
+    #[test]
+    fn mirror_progress_shows_and_an_old_result_is_ignored() {
+        let mut app = connected();
+        let progress = Arc::new(Uploading::default());
+        progress.files_total.store(4, Ordering::Relaxed);
+        progress.files_done.store(1, Ordering::Relaxed);
+        progress.bytes_total.store(4 * 1024 * 1024, Ordering::Relaxed);
+        progress.bytes_done.store(1024 * 1024, Ordering::Relaxed);
+        app.server_admin.mirror = MirrorJob::Running { id: 3, progress: progress.clone() };
+        let view = front(&app);
+        assert!(view.mirror_running && app.server_admin.busy());
+        assert_eq!(view.mirror_line, "Uploading 1 of 4 files · 1 MB of 4 MB");
+        assert!((view.mirror_fraction - 0.25).abs() < 1e-6);
+        progress.phase("Asking the server which files it already has…");
+        assert!(front(&app).mirror_line.starts_with("Asking"));
+        let _ = update(&mut app, Msg::MirrorDone(2, Ok("old".into())));
+        assert!(matches!(app.server_admin.mirror, MirrorJob::Running { id: 3, .. }));
+        let _ = update(&mut app, Msg::CancelMirror);
+        assert!(front(&app).mirror_line.starts_with("Stopping"));
+        let _ = update(&mut app, Msg::MirrorDone(3, Err("Stopped after 1 files (1 MB).".into())));
+        assert!(matches!(app.server_admin.mirror, MirrorJob::Idle));
+        assert!(app.server_admin.error.as_deref().unwrap().starts_with("Stopped"));
     }
 
     #[test]

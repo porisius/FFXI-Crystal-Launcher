@@ -124,11 +124,16 @@ struct WholeUpdate {
     revision: u64,
     displayed_revision: u64,
     last_activity: Instant,
+    /// Another component's work follows the planned work (PlayOnline's update before FFXI's,
+    /// whose files are scanned and planned only after it): the planned work running out is
+    /// not the end of the update.
+    more: bool,
 }
 impl WholeUpdate {
     fn new(now: Instant) -> Self {
         Self { started: now, stage: UpdateStage::Preparing, network: 0, pending: [0; 3],
-            disk: Rate::default(), apply: Rate::default(), fraction: None, revision: 1, displayed_revision: 0, last_activity: now }
+            disk: Rate::default(), apply: Rate::default(), fraction: None, revision: 1, displayed_revision: 0, last_activity: now,
+            more: false }
     }
     fn observe(&mut self, stage: Stage, advanced: bool, now: Instant) {
         let next = match stage {
@@ -158,6 +163,10 @@ impl WholeUpdate {
         self.last_activity = now;
     }
     fn remaining(&self, progress: &Progress, step_eta: Option<Duration>) -> Option<Duration> {
+        // What follows is not known yet: no estimate rather than "nothing left" (99%).
+        self.planned_remaining(progress, step_eta).filter(|remaining| !(self.more && remaining.is_zero()))
+    }
+    fn planned_remaining(&self, progress: &Progress, step_eta: Option<Duration>) -> Option<Duration> {
         match self.stage {
             UpdateStage::Preparing => None,
             UpdateStage::Complete | UpdateStage::Finish => Some(Duration::ZERO),
@@ -347,6 +356,13 @@ impl Operation {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.update.is_none() { state.update = Some(WholeUpdate::new(Instant::now())); }
     }
+    /// Whether another component's update follows the work planned so far (`WholeUpdate::more`).
+    pub fn expect_more_update(&self, more: bool) {
+        if let Some(update) = &mut self.state.lock().unwrap_or_else(|e| e.into_inner()).update {
+            update.more = more;
+            update.revision += 1;
+        }
+    }
     pub fn plan_update(&self, network: u64, staging: u64, apply: u64, verify: u64) {
         if let Some(update) = &mut self.state.lock().unwrap_or_else(|e| e.into_inner()).update {
             update.plan(network, staging, apply, verify, Instant::now());
@@ -516,6 +532,33 @@ mod tests {
         let complete = update.snapshot(start + Duration::from_secs(25), &downloaded, None);
         assert_eq!(complete.remaining_percent(), Some(0));
         assert_eq!(complete.fraction, Some(1.0));
+    }
+
+    /// PlayOnline's update done with FFXI's still to scan: no 99% and no "Finalizing" while
+    /// FFXI's files are checked; FFXI's own plan then carries the estimate on.
+    #[test]
+    fn a_following_component_keeps_the_estimate_open_after_the_first_ones_work() {
+        let start = Instant::now();
+        let mut update = WholeUpdate::new(start);
+        update.more = true;
+        update.disk.record(100, Duration::from_secs(10));
+        update.plan(0, 0, 0, 100, start);
+        update.observe(Stage::Verify, true, start + Duration::from_secs(5));
+        let verifying = update.snapshot(start + Duration::from_secs(5), &progress(Stage::Verify, 50, 100), None);
+        assert_eq!(verifying.remaining, Some(Duration::from_secs(10)));
+        let before = verifying.fraction.unwrap();
+        update.credit(UpdateWork::Verify, 100, None, start + Duration::from_secs(15));
+        update.observe(Stage::Check, true, start + Duration::from_secs(16));
+        let scanning = update.snapshot(start + Duration::from_secs(16), &progress(Stage::Check, 41_946, 49_427), None);
+        assert_eq!(scanning.remaining, None, "FFXI's share is not known yet");
+        assert_eq!(scanning.fraction, Some(before), "held, not 99%");
+        assert!(scanning.remaining_percent().unwrap() > 1);
+        update.more = false;
+        update.plan(0, 0, 0, 100, start + Duration::from_secs(20));
+        update.observe(Stage::Verify, true, start + Duration::from_secs(20));
+        let game = update.snapshot(start + Duration::from_secs(20), &progress(Stage::Verify, 0, 100), None);
+        assert_eq!(game.remaining, Some(Duration::from_secs(10)));
+        assert!(game.fraction.unwrap() >= before && game.fraction.unwrap() < 0.99);
     }
 
     #[test]

@@ -561,6 +561,9 @@ mod tests {
             viewer_gaps: false,
             keep_session: false,
             trigger: Default::default(),
+            dismiss_disconnect: false,
+            pad_hide: Vec::new(),
+            account_number: 0,
         };
         assert!(frontend_choice(&plan).contains("unnamed default"));
         plan.settings.windower_profile = "LandSandBoat".into();

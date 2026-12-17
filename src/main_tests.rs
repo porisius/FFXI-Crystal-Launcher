@@ -2165,6 +2165,88 @@ fn a_private_servers_update_hold_stops_the_game_update_in_its_folder() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// A private-server app whose game folder is at `installed` and whose server's saved manifest is
+/// `manifest`; accounts 1 and 2 play there.
+fn private_update_app(label: &str, installed: &str, manifest: &str) -> (App, PathBuf, PathBuf, String, String) {
+    let (mut app, root) = play_update_app(label, Some(installed));
+    for index in [1, 2] {
+        app.accounts[index].account.mode = AccountMode::Private;
+        app.accounts[index].account.server = "ffxi.example.test".into();
+    }
+    let dir = app.config.experiment.join("iced-launcher").join("private-servers").join("ffxi.example.test");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+    let game = PathBuf::from(&app.settings.install_path);
+    let (first, second) = (app.accounts[1].key.clone(), app.accounts[2].key.clone());
+    (app, root, game, first, second)
+}
+
+const NEEDS_DECEMBER: &str = r#"{"schemaVersion":1,"client":{"requiredVersion":"30261210_0","updateApproved":true,"verLock":2}}"#;
+
+/// A private server that now requires a newer client it has approved: Play updates the game
+/// folder first (one Update for every private Play in that folder), then starts the games.
+#[test]
+fn a_private_play_updates_the_game_the_server_requires_then_starts() {
+    let (mut app, root, game, first, second) = private_update_app("private-first", "30261106_0", NEEDS_DECEMBER);
+    let clicked = Instant::now();
+    app.play(vec![first.clone()]);
+    let played = Instant::now();
+    assert_eq!(app.maintenance, Some(MaintenanceKind::Update), "{}", app.status);
+    assert!(app.private_update_folder.as_ref().is_some_and(|folder| play_update::same_folder(folder, &game)));
+    assert!(app.update_scope().1, "the game's update, whatever the last version check said");
+    assert!(app.launches.as_ref().unwrap().is_empty(), "nothing starts on the old client");
+    assert!(app.accounts[1].status.contains("ffxi.example.test needs (30261210_0)") && !app.accounts[1].problem, "{}", app.accounts[1].status);
+    // The other account's Play joins that update.
+    app.play(vec![second.clone()]);
+    assert_eq!(app.private_after_update.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>(), [first.clone(), second.clone()]);
+    // The update installed December: both start, each with its own click.
+    std::fs::write(game.join("patch.ver"), patch::encode_applied_record("30261210_0", 1).unwrap()).unwrap();
+    let _ = app.update(Message::MaintenanceFinished(MaintenanceKind::Update, Ok("Updated".into()), None));
+    let started: Vec<Vec<String>> = app.launches.as_ref().unwrap().iter().map(|launch| launch.0.clone()).collect();
+    assert_eq!(started, [vec![first.clone()], vec![second.clone()]]);
+    // Its own click: the moment that Play recorded (within it), not when the update ended.
+    let start = app.launches.as_ref().unwrap()[0].2;
+    assert!(clicked <= start && start <= played, "{start:?} is not within the first Play ({clicked:?} to {played:?})");
+    assert!(app.private_update_folder.is_none() && app.private_after_update.is_empty());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The update failing, or leaving the folder still older than the server needs, starts
+/// nothing: the row says why instead of letting the login fail.
+#[test]
+fn a_private_play_whose_update_fails_or_falls_short_starts_nothing() {
+    let (mut app, root, _game, first, _) = private_update_app("private-fail", "30261106_0", NEEDS_DECEMBER);
+    app.play(vec![first.clone()]);
+    let _ = app.update(Message::MaintenanceFinished(MaintenanceKind::Update, Err("the patch server did not answer".into()), None));
+    assert!(app.launches.as_ref().unwrap().is_empty());
+    assert!(app.accounts[1].problem && app.accounts[1].status.contains("could not be updated: the patch server did not answer"), "{}", app.accounts[1].status);
+    assert!(app.private_update_folder.is_none());
+    // Updated, but the official client isn't December yet: no second update, no loop.
+    app.play(vec![first.clone()]);
+    assert_eq!(app.maintenance, Some(MaintenanceKind::Update));
+    let _ = app.update(Message::MaintenanceFinished(MaintenanceKind::Update, Ok("Updated".into()), None));
+    assert!(app.maintenance.is_none() && app.launches.as_ref().unwrap().is_empty());
+    assert!(app.accounts[1].problem && app.accounts[1].status.contains("still 30261106_0"), "{}", app.accounts[1].status);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A server that doesn't check the version, hasn't approved the new client, or is satisfied
+/// with what is installed: Play starts at once, as before.
+#[test]
+fn a_private_play_starts_at_once_when_no_update_is_needed_or_allowed() {
+    for (label, installed, manifest) in [
+        ("private-current", "30261201_0", NEEDS_DECEMBER),
+        ("private-held", "30261106_0", r#"{"schemaVersion":1,"client":{"requiredVersion":"30261210_0","updateApproved":false,"verLock":2}}"#),
+        ("private-unlocked", "30261106_0", r#"{"schemaVersion":1,"client":{"requiredVersion":"30261210_0","updateApproved":true,"verLock":0}}"#),
+    ] {
+        let (mut app, root, _game, first, _) = private_update_app(label, installed, manifest);
+        app.play(vec![first.clone()]);
+        assert!(app.maintenance.is_none(), "{label}");
+        assert_eq!(app.launches.as_ref().unwrap().iter().map(|launch| launch.0.clone()).collect::<Vec<_>>(), [vec![first.clone()]], "{label}");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
 #[test]
 fn legacy_native_default_loads_as_an_available_retail_launcher() {
     let root = std::env::temp_dir().join(format!("crystal-retail-default-{}", backend::unique_id().unwrap()));

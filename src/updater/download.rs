@@ -497,7 +497,7 @@ pub(super) fn part_path(staged: &Path, path: &str, len: u64) -> Option<PathBuf> 
 }
 
 /// The verified-cache file of a group's payload.
-fn cache_path(product: Product, staged: &Path, history: &FileHistory) -> PathBuf {
+pub(super) fn cache_path(product: Product, staged: &Path, history: &FileHistory) -> PathBuf {
     let current = history.current();
     staged.join(format!("{}-{}.bin",
         hex_md5(if product == Product::Viewer { current.direct.as_bytes() } else { history.path.as_bytes() }),

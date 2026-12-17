@@ -5,6 +5,7 @@
 mod download;
 mod lz;
 mod manifest;
+pub(crate) mod mirror;
 mod installer_baseline;
 pub(crate) mod polp;
 #[cfg(test)]
@@ -305,6 +306,8 @@ async fn run_combined_at(viewer: Option<PathBuf>, game: Option<PathBuf>, mode: M
     let mut combined = CombinedReport { viewer: None, game: None };
     let mut viewer_version = None;
     if let Some(viewer) = viewer {
+        // FFXI's update, when it follows, is planned only once PlayOnline's is done.
+        operation.expect_more_update(game.is_some());
         let pol = prepare_at(Product::Viewer, viewer, mode, &operation.component(t("PlayOnline")), servers.0, guard).await?;
         viewer_version = Some(pol.report.version.clone());
         let reports = execute(vec![pol], &operation, game.is_none(), guard).await
@@ -314,6 +317,7 @@ async fn run_combined_at(viewer: Option<PathBuf>, game: Option<PathBuf>, mode: M
     if let Some(game) = game {
         let failure = |message| CombinedFailure { message, viewer_version: viewer_version.clone() };
         let ffxi = prepare_at(Product::Ffxi, game, mode, &operation.component(t("FINAL FANTASY XI")), servers.1, guard).await.map_err(failure)?;
+        operation.expect_more_update(false);
         combined.game = execute(vec![ffxi], &operation, true, guard).await.map_err(failure)?.into_iter().next();
     }
     Ok(combined)
@@ -948,7 +952,8 @@ fn download_memory_mib(history: &FileHistory, action: &Action) -> u32 {
     peak.saturating_add(2 * SIGNATURE_BUFFER_LEN as u64).div_ceil(1 << 20).clamp(1, DOWNLOAD_BUDGET_MIB as u64) as u32
 }
 
-/// Stage `groups` (`stage_groups`) into the verified cache `staged` through the download pool
+/// Stage `groups` (`stage_groups`) into the verified cache `staged`: from the private server's
+/// mirror where it has them (`mirror::prefill`), the rest through the download pool
 /// (`download::stage`). Returns what is ready, in group order, and the decoded bytes staged.
 /// `first` is the first group's index in `downloads`.
 #[allow(clippy::too_many_arguments)]
@@ -963,6 +968,7 @@ async fn stage_plan_shared(
     downloads: &Downloads,
     first: usize,
 ) -> Result<(Vec<Ready>, u64), String> {
+    mirror::prefill(product, staged, m, &groups, op, downloads, first).await?;
     download::stage(product, server, root, staged, m, groups, op, downloads, first, download::Tuning::default(), Default::default()).await
 }
 
