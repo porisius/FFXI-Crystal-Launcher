@@ -141,11 +141,8 @@ impl Jobs {
     }
 }
 
-/// The same game folder, as Windows compares paths.
-pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
-    let plain = |path: &Path| crate::backend::plain_windows_path(path).to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
-    plain(a) == plain(b)
-}
+// The same game folder (`crystal_core::paths::same_folder`).
+pub(crate) use crystal_core::paths::same_folder;
 
 /// What the install does about the processes that use the folder (`users`).
 #[derive(Debug, Default, PartialEq, Eq)]

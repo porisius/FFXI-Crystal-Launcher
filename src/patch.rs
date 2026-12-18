@@ -29,9 +29,6 @@ use std::time::{Duration, Instant};
 
 const HEADER: usize = 16;
 const MAX_VERSION_FRAME: usize = 4096;
-/// How long a launch waits for the patch server before starting anyway (unreachable
-/// server = unverified, exactly as before; it is never a reason to refuse a launch).
-pub(crate) const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Leads the message that stops a start because the installed version is not the server's.
 pub(crate) const UPDATE_REQUIRED: &str = "Update required:";
 /// `gate`'s update-required sentence (its `tf` key; a test keeps the two equal).

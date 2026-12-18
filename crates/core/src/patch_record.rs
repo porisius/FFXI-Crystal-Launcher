@@ -7,6 +7,10 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
+/// How long a launch waits for the patch server before starting anyway (unreachable
+/// server = unverified, exactly as before; it is never a reason to refuse a launch).
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// What is installed, as the stock client reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Local {

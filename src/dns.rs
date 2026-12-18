@@ -119,7 +119,7 @@ pub(crate) fn warm(host: &'static str) {
 }
 
 // IPv4-only lookups (`resolve_a`, `resolve_server`) live in the platform-independent core.
-pub(crate) use crystal_core::net::{resolve_a, resolve_server};
+pub(crate) use crystal_core::net::resolve_a;
 
 /// A fresh A lookup that skips the Windows DNS client cache (DnsQuery_W,
 /// DNS_TYPE_A, DNS_QUERY_BYPASS_CACHE), bounded by `limit` (the resolver's own

@@ -6868,6 +6868,8 @@ async fn close_parks_now(workers: Vec<session_worker::ParkWorker>) -> Result<(),
 fn main() {
     // patch.ver's record keys come from the registry (crystal_core::patch_record).
     crystal_core::patch_record::set_seed_source(patch::registry_patch_seeds);
+    // Which processes use a game folder, and the Viewer region rule (crystal_core::updater).
+    updater::install_hooks();
     // Crystal runs elevated: DLLs it loads later come from System32 only, never from its own
     // folder or the working directory (the update helper too).
     unsafe {
