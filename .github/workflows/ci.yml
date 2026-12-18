@@ -1,10 +1,11 @@
 # Builds and tests every push and pull request on Windows, and keeps an unsigned build of the
-# launcher as a download for testing.
+# launcher as a download for testing. The platform-independent core (crates/core) is also tested
+# on Linux.
 name: CI
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main, dev, rebuild]
   pull_request:
   workflow_dispatch:
 
@@ -21,6 +22,19 @@ env:
   CRYSTAL_RELEASE_REPO: ${{ github.repository }}
 
 jobs:
+  core-linux:
+    name: Test the core on Linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test crystal-core
+        run: cargo test --locked -p crystal-core
+
   test:
     name: Build and test
     runs-on: windows-2022
