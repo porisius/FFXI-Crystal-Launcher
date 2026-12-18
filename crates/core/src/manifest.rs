@@ -17,14 +17,19 @@ pub struct FileSig {
     pub md5_word: i32,
 }
 
-struct Signature {
+/// A file's signature (`FileSig`) and full MD5, computed as its bytes stream past.
+pub struct Signature {
     bytes: u64,
     sum: i32,
     digest: md5::Context,
 }
 
+impl Default for Signature {
+    fn default() -> Self { Self::new() }
+}
+
 impl Signature {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             bytes: 0,
             sum: 0,
@@ -32,7 +37,7 @@ impl Signature {
         }
     }
 
-    fn append(&mut self, bytes: &[u8]) {
+    pub fn append(&mut self, bytes: &[u8]) {
         self.bytes += bytes.len() as u64;
         // Widen each bounded chunk so LLVM can vectorize the reduction.
         for chunk in bytes.chunks(1024 * 1024) {
@@ -42,13 +47,18 @@ impl Signature {
         self.digest.consume(bytes);
     }
 
-    fn finish(self) -> FileSig {
+    pub fn finish(self) -> FileSig {
+        self.finish_with_md5().0
+    }
+
+    /// The signature and the whole MD5 (the installer list pins full digests).
+    pub fn finish_with_md5(self) -> (FileSig, [u8; 16]) {
         let digest = self.digest.compute();
-        FileSig {
+        (FileSig {
             len: self.bytes,
             byte_sum: self.sum,
             md5_word: i32::from_le_bytes(digest.0[..4].try_into().unwrap()),
-        }
+        }, digest.0)
     }
 }
 

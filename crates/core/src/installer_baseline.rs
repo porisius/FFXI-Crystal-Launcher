@@ -13,6 +13,12 @@ impl Baseline {
         self.0.get(&path.replace('\\', "/").to_ascii_lowercase())
             .is_some_and(|identity| identity.len == len && identity.md5 == md5)
     }
+    /// The installer's length for `path`, if the installer puts a file there.
+    pub fn len_of(&self, path: &str) -> Option<u64> {
+        self.0.get(&path.replace('\\', "/").to_ascii_lowercase()).map(|identity| identity.len)
+    }
+    /// How many files the installer puts in the FFXI folder.
+    pub fn count(&self) -> usize { self.0.len() }
     /// The same, from a file signature's length and MD5 word (`FileSig`): no need to read the file.
     pub fn matches_sig(&self, path: &str, len: u64, md5_word: i32) -> bool {
         self.0.get(&path.replace('\\', "/").to_ascii_lowercase())

@@ -15,20 +15,27 @@ test-support = []
 
 [dependencies]
 md5 = "=0.7.0"
-flate2 = "1"
+# zlib-rs: MSZIP cabinets need a preset dictionary per block (installer_files).
+flate2 = { version = "1", features = ["zlib-rs"] }
 serde = { version = "1", features = ["derive"] }
 # Cancellation wakes (operation), and the updater's patch-server connections and workers.
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "io-util", "macros", "sync"] }
 serde_json = "1"
 # The client file mirror (updater::mirror).
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls"] }
+# SE's installer read without running it (installer_files): its MSI tables.
+msi = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Globalization", "Win32_Storage_FileSystem", "Win32_Networking_WinSock"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# The system's libarchive, loaded when SE's installer is unpacked (rar).
+libloading = "0.8"
 
 [dev-dependencies]
+# Writes the cabinets installer_files' tests read with its own MSZIP reader.
+cab = "0.6"
 sha2 = "0.10"
 chrono = { version = "=0.4.45", features = ["clock"] }
