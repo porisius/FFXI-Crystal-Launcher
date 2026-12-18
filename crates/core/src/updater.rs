@@ -732,12 +732,7 @@ async fn stage_updates(updates: Vec<PreparedUpdate>, operation: &Operation) -> R
     Ok(staged_updates)
 }
 
-#[cfg(test)]
-fn commit(update: PreparedUpdate, ready: Vec<Ready>, operation: &Operation) -> Result<Report, String> {
-    commit_with_guard(update, ready, operation, ensure_idle)
-}
-
-/// `commit` with the liveness guard as a seam for isolated fixture tests.
+/// Commits a staged update, with the liveness guard as a seam for isolated fixture tests.
 fn commit_with_guard(mut update: PreparedUpdate, ready: Vec<Ready>, operation: &Operation,
     guard: impl Fn(&Path) -> Result<(), String>) -> Result<Report, String> {
     operation.check_cancelled()?; guard(&update.root)?;
@@ -1858,7 +1853,7 @@ fn write_journal(root: &Path, j: &Journal) -> Result<(), String> {
     )
 }
 /// Transaction mechanics share an internal liveness seam with isolated fixture
-/// tests. Every production call goes through `commit` and its real process guard.
+/// tests. Every production call goes through `commit_with_guard` with the real process guard (`ensure_idle`).
 #[cfg(test)]
 fn apply_with_guard<F, G>(
     root: &Path,

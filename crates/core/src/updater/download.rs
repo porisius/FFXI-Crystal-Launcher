@@ -4,7 +4,7 @@
 //! one store thread (`patch-store`) that writes them into memory (small transfers) or a
 //! preallocated `.xi-part` file whose header records a durable resume frontier. Each group is
 //! decoded, verified and staged as soon as its last chunk lands, while the rest keeps
-//! downloading; the install itself is still one transaction after staging (`commit`).
+//! downloading; the install itself is still one transaction after staging (`commit_with_guard`).
 use super::*;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;

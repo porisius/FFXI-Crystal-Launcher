@@ -263,6 +263,7 @@ mod tests {
     /// IPv4 literals only: unit tests never send a real query.
     #[test]
     fn patch_hosts_resolve_through_getaddrinfo_to_ipv4() {
+        use crystal_core::net::resolve_server;
         assert_eq!(resolve_a("124.150.156.107", 53001).unwrap(), [std::net::SocketAddrV4::new(Ipv4Addr::new(124, 150, 156, 107), 53001)]);
         assert_eq!(resolve_server("127.0.0.1:54000").unwrap(), [std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 54000)]);
         assert!(resolve_server("pc001W2U.pol.com").is_err(), "a server string needs its port");

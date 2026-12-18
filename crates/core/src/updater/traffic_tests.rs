@@ -1260,6 +1260,12 @@ async fn a_cancelled_large_download_resumes_at_its_part_frontier() {
     let header = fs::read(&part).unwrap()[..16].to_vec();
     let frontier = u64::from_le_bytes(header[8..].try_into().unwrap());
     assert!(frontier > 0 && frontier % 0x10000 == 0 && frontier <= received, "frontier {frontier}, received {received}");
+    // The cancelled run's connections end before the log is cleared: on Linux the server can
+    // still read requests that were pipelined before the cancel and log them late.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while log.conns.lock().unwrap().iter().any(|(_, ended)| ended.is_none()) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     log.asked.lock().unwrap().clear();
     let op = Operation::new();
     let (ready, _) = pool(&addr, &root, &m, &planned, &op, tuning(MAX_DOWNLOAD_WORKERS, download::MAX_DEPTH)).await.0.unwrap();
