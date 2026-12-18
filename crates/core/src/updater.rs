@@ -1769,14 +1769,17 @@ fn plain_component(at: &Path) -> Result<(), String> {
 /// `root\rel`, with each component below `root` checked (`plain_component`). The root itself was
 /// checked in full where it was accepted (`prepare_with`, `recover_interrupted`), so it is not
 /// stat'ed again for every file.
+/// `rel` (a path in SE's list) inside `root`. Windows matches names in any letter case by
+/// itself; elsewhere each part takes the spelling already on disk when only its case differs,
+/// so a patch replaces the installer's `imeuidll.dll` instead of adding `ImeUiDll.dll` beside it.
 fn confined(root: &Path, rel: &str) -> Result<PathBuf, String> {
     validate_relative(rel)?;
     let mut at = root.to_path_buf();
     for part in rel.split('/') {
-        at.push(part);
+        at = crate::paths::existing_case(&at, part);
         plain_component(&at)?;
     }
-    Ok(root.join(rel))
+    if cfg!(windows) { Ok(root.join(rel)) } else { Ok(at) }
 }
 fn save(path: &Path, data: &[u8]) -> Result<(), String> {
     // The temporary file shares `path`'s parents; `publish` checks both leaves.

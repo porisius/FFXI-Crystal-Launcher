@@ -17,6 +17,8 @@ impl Baseline {
     pub fn len_of(&self, path: &str) -> Option<u64> {
         self.0.get(&path.replace('\\', "/").to_ascii_lowercase()).map(|identity| identity.len)
     }
+    /// The bytes the installer puts in the FFXI folder.
+    pub fn total_len(&self) -> u64 { self.0.values().map(|identity| identity.len).sum() }
     /// How many files the installer puts in the FFXI folder.
     pub fn count(&self) -> usize { self.0.len() }
     /// The same, from a file signature's length and MD5 word (`FileSig`): no need to read the file.
