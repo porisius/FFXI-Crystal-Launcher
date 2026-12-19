@@ -3,6 +3,7 @@
 #   2. git tag v1.2.3 && git push origin v1.2.3
 # Needs the CRYSTAL_UPDATE_KEY secret and the matching assets/update-public-key.hex
 # (docs/RELEASING.md). Installed launchers find the release and update themselves.
+# The release also carries crystal-install for Linux (FFXI from nothing for a LandSandBoat server).
 name: Release
 
 on:
@@ -21,8 +22,32 @@ env:
   CRYSTAL_RELEASE_REPO: ${{ github.repository }}
 
 jobs:
+  crystal-install-linux:
+    name: Build crystal-install for Linux
+    # Ubuntu 22.04's glibc (2.35) is XI on Anything's minimum.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Test crystal-core and build crystal-install
+        run: |
+          cargo test --locked -p crystal-core
+          cargo build --locked --release -p crystal-core --bin crystal-install
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p "$RUNNER_TEMP/out"
+          tar -C target/release -czf "$RUNNER_TEMP/out/crystal-install-$version-linux-x86_64.tar.gz" crystal-install
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crystal-install-linux
+          path: ${{ runner.temp }}/out/
+          retention-days: 1
+
   release:
     name: Build, sign and publish
+    needs: crystal-install-linux
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v5
@@ -105,6 +130,11 @@ jobs:
             Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue
           }
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: crystal-install-linux
+          path: ${{ runner.temp }}/linux
+
       - name: Publish the GitHub release
         shell: pwsh
         env:
@@ -115,7 +145,8 @@ jobs:
           $files = @(
             "$env:RUNNER_TEMP\signed\Crystal-Launcher-$env:VERSION.zip",
             "$env:RUNNER_TEMP\signed\launcher-update.json",
-            "$env:RUNNER_TEMP\package\Crystal-Launcher-$env:VERSION-Setup.exe"
+            "$env:RUNNER_TEMP\package\Crystal-Launcher-$env:VERSION-Setup.exe",
+            "$env:RUNNER_TEMP\linux\crystal-install-$env:VERSION-linux-x86_64.tar.gz"
           )
           foreach ($file in $files) { if (-not (Test-Path -LiteralPath $file)) { throw "Missing $file" } }
           $sums = Join-Path $env:RUNNER_TEMP 'SHA256SUMS.txt'

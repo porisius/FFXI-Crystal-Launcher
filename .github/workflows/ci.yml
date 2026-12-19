@@ -24,7 +24,9 @@ env:
 jobs:
   core-linux:
     name: Test the core on Linux
-    runs-on: ubuntu-24.04
+    # Ubuntu 22.04's glibc (2.35) is XI on Anything's minimum: crystal-install built here runs
+    # wherever it does.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
 
@@ -34,6 +36,18 @@ jobs:
 
       - name: Test crystal-core
         run: cargo test --locked -p crystal-core
+
+      - name: Build crystal-install
+        run: |
+          cargo build --locked --release -p crystal-core --bin crystal-install
+          mkdir -p "$RUNNER_TEMP/crystal-install"
+          cp target/release/crystal-install "$RUNNER_TEMP/crystal-install/"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crystal-install-linux-x86_64-${{ github.sha }}
+          path: ${{ runner.temp }}/crystal-install/
+          retention-days: 14
 
   test:
     name: Build and test
