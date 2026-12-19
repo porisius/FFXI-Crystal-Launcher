@@ -10,6 +10,7 @@
 
 use super::manifest::{FileSig, Manifest};
 use super::{download, ensure_plain, save, Downloads, Product, StageGroup};
+use crate::installer_index::{self, InstallerFile};
 use crate::operation::Operation;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -280,8 +281,158 @@ pub fn upload_plan(game: &Path, scope: UploadScope) -> Result<(String, Vec<Uploa
     }).map(|history| {
         let sig = history.current().sig;
         Upload { path: history.path.clone(), name: object_name(sig), len: sig.len, sig }
-    }).collect();
+    });
+    let mut files: Vec<Upload> = files.collect();
+    if scope == UploadScope::Everything {
+        // And what only the installer has: a fresh install then needs no installer download.
+        files.extend(installer_only_in(&manifest)?.into_iter().map(|file|
+            Upload { path: file.path.clone(), name: object_name(file.sig), len: file.sig.len, sig: file.sig }));
+    }
     Ok((newest, files))
+}
+
+/// The installer's files that `manifest` (SE's patch list) doesn't list: SE's patch servers
+/// never send them, so only the installer, or a mirror they were uploaded to, has them.
+fn installer_only_in(manifest: &Manifest) -> Result<Vec<&'static InstallerFile>, String> {
+    let listed: std::collections::HashSet<String> = manifest.files.iter().map(|history| history.path.to_ascii_lowercase()).collect();
+    Ok(installer_index::load()?.iter().filter(|file| !listed.contains(&file.path.to_ascii_lowercase())).collect())
+}
+
+/// `target` holds `file`'s bytes: its length first, then its signature and full MD5.
+fn has_bytes(target: &Path, file: &InstallerFile) -> bool {
+    use std::io::Read;
+    if !std::fs::metadata(target).is_ok_and(|meta| meta.is_file() && meta.len() == file.sig.len) { return false; }
+    let Ok(mut reader) = std::fs::File::open(target) else { return false };
+    let mut signature = super::manifest::Signature::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => signature.append(&buffer[..n]),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    signature.finish_with_md5() == (file.sig, file.md5)
+}
+
+/// Writes `data` to `target` through a temporary file named after the whole file name
+/// (`se557.rmw.xi-part`): `save`'s temporary file swaps the extension, which suits the cache's
+/// unique names but would give `se557.rme`, `.rmp` and `.rmw`, fetched at once into one game
+/// folder, the same temporary file.
+fn save_beside(target: &Path, data: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut name = target.file_name().unwrap_or_default().to_os_string();
+    name.push(".xi-part");
+    let tmp = target.with_file_name(name);
+    ensure_plain(target)?;
+    ensure_plain(&tmp)?;
+    let written = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {error}", target.display()));
+    }
+    super::publish(&tmp, target)
+}
+
+/// What `fetch_installer_files` did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct InstallerFetch {
+    /// Files fetched from the mirror and put in place.
+    pub fetched: usize,
+    /// Files already there with the installer's bytes.
+    pub present: usize,
+    pub bytes: u64,
+    /// Files the mirror didn't have (or couldn't send right): only SE's installer has them.
+    pub missing: Vec<String>,
+}
+
+/// Brings the installer's files that SE's patch list doesn't cover into the updated FFXI folder
+/// `game` from the mirror (`set`), each checked against the installer index (length, byte sum,
+/// full MD5) and written in the installer's letter case. The folder's patch.cfg says what the
+/// list covers, so this follows an Update. `progress` gets each file's bytes as it lands.
+/// Errors when there is no mirror, or when cancelled; files the mirror lacks are listed.
+pub async fn fetch_installer_files(game: &Path, op: &Operation, progress: Arc<dyn Fn(u64) + Send + Sync>) -> Result<InstallerFetch, String> {
+    let base = current().ok_or("No client file mirror is set")?;
+    let text = std::fs::read_to_string(game.join("patch.cfg")).map_err(|e| format!("{}: patch.cfg: {e}", game.display()))?;
+    let manifest = super::manifest::parse(&text).map_err(|e| format!("patch.cfg could not be read: {e}"))?;
+    let mut report = InstallerFetch::default();
+    let mut todo = Vec::new();
+    for file in installer_only_in(&manifest)? {
+        op.check_cancelled()?;
+        let target = super::confined(game, &file.path)?;
+        if has_bytes(&target, file) {
+            report.present += 1;
+        } else {
+            todo.push((file, target));
+        }
+    }
+    if todo.is_empty() { return Ok(report); }
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(4))
+        .read_timeout(Duration::from_secs(20))
+        .user_agent(concat!("CrystalLauncher/", env!("CARGO_PKG_VERSION")))
+        .build().map_err(|e| e.to_string())?;
+    let report = Arc::new(Mutex::new(report));
+    let unreachable = Arc::new(AtomicBool::new(false));
+    let workers = Arc::new(tokio::sync::Semaphore::new(WORKERS));
+    let budget = Arc::new(tokio::sync::Semaphore::new(BUDGET_MIB as usize));
+    let mut fetches = tokio::task::JoinSet::new();
+    for (file, target) in todo {
+        let Ok(url) = base.join(&object_path(file.sig)) else { continue };
+        let (client, op, unreachable, workers, budget, report, progress) =
+            (client.clone(), op.clone(), unreachable.clone(), workers.clone(), budget.clone(), report.clone(), progress.clone());
+        fetches.spawn(async move {
+            let missing = || report.lock().unwrap_or_else(|e| e.into_inner()).missing.push(file.path.clone());
+            let Ok(_worker) = workers.acquire_owned().await else { missing(); return Ok(()) };
+            let mib = u32::try_from(file.sig.len.div_ceil(1 << 20)).unwrap_or(u32::MAX).clamp(1, BUDGET_MIB);
+            let Ok(_memory) = budget.acquire_many_owned(mib).await else { missing(); return Ok(()) };
+            if unreachable.load(Ordering::Relaxed) { missing(); return Ok(()); }
+            op.check_cancelled()?;
+            let wanted = Wanted { progress: 0, official: 0, path: file.path.clone(), sig: file.sig, cache: target.clone() };
+            match fetch(&client, url, &wanted, &op, |_| {}).await {
+                Fetched::Bytes(data) => {
+                    let (sig, md5) = (file.sig, file.md5);
+                    let len = data.len() as u64;
+                    let saved = tokio::task::spawn_blocking(move || {
+                        FileSig::of(&data) == sig && md5::compute(&data).0 == md5
+                            && target.parent().is_none_or(|parent| std::fs::create_dir_all(parent).is_ok())
+                            && save_beside(&target, &data).is_ok()
+                    }).await.unwrap_or(false);
+                    if saved {
+                        let mut report = report.lock().unwrap_or_else(|e| e.into_inner());
+                        report.fetched += 1;
+                        report.bytes += len;
+                        progress(len);
+                    } else {
+                        missing();
+                    }
+                }
+                Fetched::Unreachable => { unreachable.store(true, Ordering::Relaxed); missing(); }
+                Fetched::Cancelled(error) => return Err(error),
+                Fetched::Missing => missing(),
+            }
+            Ok(())
+        });
+    }
+    let mut cancelled = None;
+    while let Some(joined) = fetches.join_next().await {
+        if let Ok(Err(error)) = joined {
+            cancelled.get_or_insert(error);
+            fetches.abort_all();
+        }
+    }
+    if let Some(error) = cancelled { return Err(error); }
+    let mut report = Arc::try_unwrap(report).map(|report| report.into_inner().unwrap_or_else(|e| e.into_inner()))
+        .unwrap_or_else(|shared| shared.lock().unwrap_or_else(|e| e.into_inner()).clone());
+    report.missing.sort();
+    Ok(report)
 }
 
 /// `file`'s bytes from the installation at `game`, if they are the official version: a modified or
@@ -344,7 +495,12 @@ mod tests {
         assert_eq!(files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["ROM/1/b.DAT"]);
         assert_eq!(files[0].name, object_name(FileSig::of(new)));
         let (_, every) = upload_plan(&game, UploadScope::Everything).unwrap();
-        assert_eq!(every.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["ROM/1/a.DAT", "ROM/1/b.DAT"]);
+        // Every listed file, then every installer file the list doesn't cover (here: all of them).
+        assert_eq!(every.iter().take(2).map(|f| f.path.as_str()).collect::<Vec<_>>(), ["ROM/1/a.DAT", "ROM/1/b.DAT"]);
+        let installer = crate::installer_index::load().unwrap();
+        assert_eq!(every.len(), 2 + installer.len());
+        let main = every.iter().find(|f| f.path == "FFXiMain.dll").unwrap();
+        assert_eq!(main.name, object_name(installer.iter().find(|f| f.path == "FFXiMain.dll").unwrap().sig));
         std::fs::write(game.join("ROM/1/b.DAT"), b"my own mod").unwrap();
         assert!(read_upload(&game, &files[0]).unwrap_err().contains("not the official version"));
         std::fs::write(game.join("ROM/1/b.DAT"), new).unwrap();

@@ -306,7 +306,7 @@ async fn prepare_with(product: Product, install: PathBuf, mode: Mode, operation:
     let root = fs::canonicalize(&install).map_err(|e| tf("Install directory: {error}", &[("error", &e)]))?;
     ensure_plain(&root)?;
     if !root.is_dir() { return Err(t("Install must be a directory").into()); }
-    validate_installation(product, &root)?;
+    if !(product == Product::Ffxi && new_install_allowed(&root)) { validate_installation(product, &root)?; }
     let lock = if mode != Mode::Check {
         if play.is_none() { guard(&root)?; }
         let state = confined(&root, STATE_DIR)?;
@@ -1391,6 +1391,23 @@ static TARGET: Mutex<Option<(PathBuf, String)>> = Mutex::new(None);
 /// The newest official file list, saved by every FFXI update for the version picker: after an
 /// earlier version is installed, patch.cfg only knows the versions up to it.
 const OFFICIAL_LIST: &str = ".xi-updater/official-list.cfg";
+
+/// FFXI folders an Update may fill from nothing (`allow_new_install`).
+static NEW_INSTALLS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Lets an Update of `root` start in a folder that holds no FFXI yet (`allowed`), or no longer
+/// (`!allowed`): an install from nothing, where every listed file comes from the mirror or SE
+/// and `mirror::fetch_installer_files` brings the rest. Otherwise an Update refuses a folder
+/// without FFXI's files, so a wrong folder choice never fills with 11 GB.
+pub fn allow_new_install(root: &Path, allowed: bool) {
+    let mut roots = NEW_INSTALLS.lock().unwrap_or_else(|e| e.into_inner());
+    roots.retain(|known| !crate::paths::same_folder(known, root));
+    if allowed { roots.push(root.to_path_buf()); }
+}
+
+fn new_install_allowed(root: &Path) -> bool {
+    NEW_INSTALLS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|known| crate::paths::same_folder(known, root))
+}
 
 /// The version the next FFXI Update of `root` installs (`None`: the newest).
 pub fn set_target(root: &Path, stamp: Option<String>) {
