@@ -29,9 +29,13 @@ RequestExecutionLevel user
 SetCompressor lzma
 AllowSkipFiles off
 BrandingText "Crystal Launcher"
-; Version information on Setup itself (APP_VERSION is x.y.z; Windows wants four parts).
-VIProductVersion "${APP_VERSION}.0"
-VIFileVersion "${APP_VERSION}.0"
+; Version information on Setup itself. Windows wants four numbers: FILE_VERSION is APP_VERSION in
+; that form (build-release.ps1: 1.2.9-lsb.1 -> 1.2.9.1); APP_VERSION.0 for a plain x.y.z.
+!ifndef FILE_VERSION
+  !define FILE_VERSION "${APP_VERSION}.0"
+!endif
+VIProductVersion "${FILE_VERSION}"
+VIFileVersion "${FILE_VERSION}"
 VIAddVersionKey /LANG=0 "ProductName" "Crystal Launcher"
 VIAddVersionKey /LANG=0 "CompanyName" "Crystal Launcher project"
 VIAddVersionKey /LANG=0 "FileDescription" "Crystal Launcher Setup"

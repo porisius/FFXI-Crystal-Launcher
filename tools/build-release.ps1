@@ -98,8 +98,14 @@ try {
         $versionMatch = [regex]::Match((Get-Content -LiteralPath (Join-Path $root 'Cargo.toml') -Raw), '(?m)^version\s*=\s*"([^"]+)"')
         if (-not $versionMatch.Success) { throw 'Launcher package version is missing.' }
         $version = $versionMatch.Groups[1].Value
+        # Windows' file version is four numbers: 1.2.9 -> 1.2.9.0, 1.2.9-lsb.1 -> 1.2.9.1 (the
+        # suffix's number, so a later -lsb.2 still sorts above it).
+        $fileMatch = [regex]::Match($version, '^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z]+(?:\.(\d+))?)?$')
+        if (-not $fileMatch.Success) { throw "Launcher package version $version can't be written as a Windows file version." }
+        $build = if ($fileMatch.Groups[4].Success) { $fileMatch.Groups[4].Value } else { '0' }
+        $fileVersion = '{0}.{1}.{2}.{3}' -f $fileMatch.Groups[1].Value, $fileMatch.Groups[2].Value, $fileMatch.Groups[3].Value, $build
         $setup = Join-Path $outputDir "Crystal-Launcher-$version-Setup.exe"
-        & $compiler /V2 "/DPACKAGE_DIR=$outputDir" "/DOUTPUT_FILE=$setup" "/DAPP_VERSION=$version" (Join-Path $PSScriptRoot 'installer.nsi')
+        & $compiler /V2 "/DPACKAGE_DIR=$outputDir" "/DOUTPUT_FILE=$setup" "/DAPP_VERSION=$version" "/DFILE_VERSION=$fileVersion" (Join-Path $PSScriptRoot 'installer.nsi')
         if ($LASTEXITCODE -ne 0) { throw "Installer compilation failed ($LASTEXITCODE)." }
         Write-Host "Wrote $setup"
     }
