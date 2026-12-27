@@ -3,13 +3,6 @@
 # The count is written to downloads.json on the `badges` branch, never to main.
 name: Download badge
 
-on:
-  schedule:
-    - cron: '17 */6 * * *'
-  release:
-    types: [published]
-  workflow_dispatch:
-
 permissions:
   contents: write
 
