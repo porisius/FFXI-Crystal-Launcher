@@ -134,7 +134,7 @@ impl Config {
 // Windows path forms live in the platform-independent core.
 pub use crystal_core::paths::plain_windows_path;
 
-#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AccountMode {
     Private,
     Retail,

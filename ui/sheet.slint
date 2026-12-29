@@ -84,6 +84,16 @@ export component AccountSheet inherits SideSheet {
                     }
                 }
             }
+            // Retail or private server, chosen while adding: a saved account keeps its type.
+            if !View.sheet.editing: Labelled {
+                caption: View.sheet-strings.account-type;
+                Segmented {
+                    modal: true;
+                    items: View.account-types;
+                    current: View.sheet.retail ? 0 : 1;
+                    picked(index) => { View.sheet-mode(index); }
+                }
+            }
             LabelledField {
                 caption: View.sheet-strings.display-name;
                 placeholder: View.sheet-strings.display-placeholder;

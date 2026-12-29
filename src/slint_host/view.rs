@@ -214,6 +214,7 @@ pub(super) fn wire(ui: &MainWindow) {
     view.on_sheet_edited(|i, value| { if let Some(field) = index(i).and_then(|i| FIELDS.get(i)) { send(Message::EditorChanged(*field, value.into())); } });
     view.on_sheet_folder_edited(|value| send(Message::AccountInstallChanged(value.into())));
     view.on_sheet_region(|i| { if (0..3).contains(&i) { send(Message::EditorRegion(i as u8)); } });
+    view.on_sheet_mode(|i| send(Message::EditorMode(if i == 1 { AccountMode::Private } else { AccountMode::Retail })));
     view.on_sheet_launch(|i| { if let Some(value) = index(i).and_then(|i| EDITOR_LAUNCH.get(i)) { send(Message::EditorLaunchWith(*value)); } });
     view.on_sheet_flag(|i, on| act(|s| Some(match i {
         0 => Message::EditorFlag(EditorFlag::UsesOtp, on),
@@ -379,6 +380,7 @@ fn sheet_strings() -> SheetStrings {
         password_placeholder: t("Password").into(),
         pol_password_placeholder: t("PlayOnline password").into(),
         region: t("Region").into(),
+        account_type: t("Account type").into(),
         region_note: t("EU and JP sign-in is experimental.").into(),
         uses_otp: t("Uses a one-time password (security token)").into(),
         totp_key: t("Authenticator key").into(),
@@ -1163,6 +1165,8 @@ pub(super) fn sheet_shown(app: &App) -> bool {
 }
 
 fn sheet(view: &View, app: &App, state: &mut State) {
+    // In the current language: the editor is drawn again after a language change.
+    view.set_account_types(ModelRc::new(VecModel::from(vec![SharedString::from(t("Retail")), t("Private server").into()])));
     // The close and delete confirmations stack above the sheet: it hides behind them.
     put!(view, get_sheet_open, set_sheet_open, sheet_shown(app));
     let Some(editor) = &app.editor else {

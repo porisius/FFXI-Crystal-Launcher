@@ -171,6 +171,7 @@ export struct SheetStrings {
     se-password: string,
     password-placeholder: string,
     pol-password-placeholder: string,
+    account-type: string,
     region: string,
     region-note: string,
     uses-otp: string,
@@ -378,6 +379,8 @@ export global View {
     in property <SheetStrings> sheet-strings;
     in property <Sheet> sheet;
     in property <[string]> regions;
+    /// A new account's type: Retail, Private server.
+    in property <[string]> account-types;
     in property <[string]> launch-choices;
     /// A private-server account's Launch with: xiloader, Windower, Ashita.
     in property <[string]> private-launch-choices;
@@ -400,6 +403,7 @@ export global View {
     callback sheet-edited(int, string);
     callback sheet-folder-edited(string);
     callback sheet-region(int);
+    callback sheet-mode(int);
     callback sheet-launch(int);
     /// crate::EditorFlag's order: uses OTP, sign in now, show ID, show password, change password,
     /// show authenticator key, change authenticator key, no hairpin.

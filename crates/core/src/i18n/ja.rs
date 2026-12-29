@@ -39,6 +39,7 @@ pub static JA: &[(&str, &str)] = &[
     ("Account order could not be saved: {error}", "アカウントの順序を保存できませんでした：{error}"),
     ("Account order saved.", "アカウントの順序を保存しました。"),
     ("Account settings", "アカウント設定"),
+    ("Account type", "アカウントの種類"),
     ("Accounts", "アカウント"),
     ("Accounts saved, but launcher settings were not saved: {error}", "アカウントは保存しましたが、ランチャーの設定は保存できませんでした：{error}"),
     ("Accounts saved.", "アカウントを保存しました。"),

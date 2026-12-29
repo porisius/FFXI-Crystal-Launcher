@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "crystal-core"
-version = "1.2.9-lsb.1"
+version = "1.2.9-lsb.2"
 dependencies = [
  "cab",
  "chrono",
@@ -6672,7 +6672,7 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xi-launcher"
-version = "1.2.9-lsb.1"
+version = "1.2.9-lsb.2"
 dependencies = [
  "chrono",
  "crystal-core",

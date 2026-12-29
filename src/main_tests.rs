@@ -5402,3 +5402,25 @@ fn warm_start_off_parks_nothing() {
     let _ = app.update(Message::WarmStart(true));
     assert_eq!(app.park_keys().len(), 3);
 }
+
+/// A new account can be a private-server account (Settings had no way to make one after the
+/// move to the Slint interface); a saved account keeps its type.
+#[test]
+fn a_new_account_can_be_a_private_server_account_and_a_saved_one_keeps_its_type() {
+    let mut app = app();
+    app.vault_ready = true;
+    let _ = app.update(Message::NewAccount);
+    assert_eq!(app.editor.as_ref().map(|editor| editor.account.mode), Some(AccountMode::Retail));
+    let _ = app.update(Message::EditorMode(AccountMode::Private));
+    assert_eq!(app.editor.as_ref().map(|editor| editor.account.mode), Some(AccountMode::Private));
+    let _ = app.update(Message::EditorMode(AccountMode::Retail));
+    assert_eq!(app.editor.as_ref().map(|editor| editor.account.mode), Some(AccountMode::Retail));
+    app.editor = None;
+
+    let key = app.accounts[0].key.clone();
+    let mode = app.accounts[0].account.mode;
+    let _ = app.update(Message::EditAccount(key));
+    let flipped = if mode == AccountMode::Retail { AccountMode::Private } else { AccountMode::Retail };
+    let _ = app.update(Message::EditorMode(flipped));
+    assert_eq!(app.editor.as_ref().map(|editor| editor.account.mode), Some(mode), "a saved account keeps its type");
+}

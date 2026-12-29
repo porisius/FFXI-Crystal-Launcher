@@ -744,6 +744,8 @@ pub(crate) enum Message {
     NewAccount,
     EditAccount(String),
     EditorChanged(Field, String),
+    /// A new account's type: retail (PlayOnline) or a private server (xiloader).
+    EditorMode(AccountMode),
     EditorRegion(u8),
     // the editor's Launch section (None = use the default).
     EditorLaunchWith(Option<crate::backend::LaunchWith>),
@@ -5796,6 +5798,12 @@ impl App {
                     };
                     destination.zeroize();
                     *destination = value;
+                }
+            }
+            Message::EditorMode(mode) => {
+                // Chosen only while adding an account: a saved account keeps its type.
+                if let Some(editor) = self.editor_mut() {
+                    if editor.key.is_none() { editor.account.mode = mode; }
                 }
             }
             Message::EditorRegion(region) => {
